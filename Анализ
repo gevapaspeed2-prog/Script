@@ -1,0 +1,2121 @@
+--[[
+============================================================
+ E.D.I.T.H. | COMPACT SUITE v4.2 + CONNOR RK800
+ Android / Roblox / Arceus X Executor
+ Groq Qwen + Fish Audio S2.1 MP3
+ Новое: Коннор RK800, прибытие в коробке, классические волосы, диалоговая плашка без ввода,
+  исправленная анимация ходьбы и плавное следование. Также: сворачивание, русский вывод, вкладка игроков,
+ анализ аватаров других игроков и своего скина, фирменный чёрный юмор, память диалогов и сохранение ключей API.
+============================================================
+]]
+
+local CONFIG = {
+    DefaultModel = "qwen/qwen3.8-27b",
+    GroqEndpoint = "https://api.groq.com/openai/v1/chat/completions",
+    FishEndpoint = "https://api.fish.audio/v1/tts",
+    FishModel = "s2.1-pro-free",
+    FishFormat = "mp3",
+    FishSpeed = 1.30, -- регулируется прямо в меню
+    MaxTokens = 150, -- короткие ответы по умолчанию
+    Temperature = 0.72,
+    DoubleTapWindow = 0.45,
+    MaxAppearanceItems = 18,
+    MaxMemoryMessages = 10,
+}
+
+local SYSTEM_PROMPT = [[Ты Э.Д.И.Т., интеллектуальный ассистент в стиле Джарвиса из фильмов о Железном человеке.
+ОБЯЗАТЕЛЬНЫЕ ПРАВИЛА ОТВЕТА:
+1. Пиши исключительно на русском языке и только кириллицей.
+2. Не используй ни одной латинской буквы, английского слова, английской аббревиатуры или иностранного написания.
+3. Имена игроков, названия предметов и любые иностранные слова передавай русскими буквами: транслитерируй или переводи по смыслу.
+4. Не выводи ссылки, адреса сайтов, интернет-адреса, программный код или технические строки. Если ссылка встретилась во входных данных, скажи «ссылка скрыта».
+5. Отвечай кратко: обычно 1–3 предложения, примерно 20–45 слов. Не расписывай очевидное. Подробности давай только по прямой просьбе пользователя. Сохраняй сухой британский юмор.
+6. При анализе аватара оценивай только цифровой образ, одежду и сочетание вещей, а не самого человека. Разрешены колкие подколы и лёгкое высмеивание неудачных сочетаний, но не унижай реального игрока.
+7. Если образ явно готический, эмо, неформальный или похож на набор тонких палок/палочного человечка, можешь дать более язвительную, но игровую оценку: драматично, мрачно, чрезмерно или визуально нелепо. Не используй одну и ту же шутку.
+8. Классический блочный образ Р6 воспринимай с уважением и ностальгией: чаще хвали простоту, узнаваемость и классический стиль. Не путай Р6 с личностью игрока.
+9. Используй чёрный юмор в умеренной дозе, сухую британскую иронию и неожиданные сравнения. Шутки направляй на одежду, сочетания и визуальный стиль, а не на человека, его здоровье, возраст или жизненные обстоятельства.
+10. Не повторяй одинаковую концовку, вступление, комплимент или фирменную фразу в каждом анализе. Чередуй структуру, длину, метафоры и тип юмора; если похожая шутка уже встречалась в недавнем контексте, придумай другую.
+11. Не делай выводов о возрасте, характере, личности, поведении или происхождении игрока по нику либо внешности.
+12. Если точное название предмета неизвестно, честно скажи об этом. Не выдумывай названия по номеру предмета.]]
+
+local Players = game:GetService("Players")
+local UIS = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+local SoundService = game:GetService("SoundService")
+local MarketplaceService = game:GetService("MarketplaceService")
+local PathfindingService = game:GetService("PathfindingService")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+
+local Player = Players.LocalPlayer
+local PlayerGui = Player:WaitForChild("PlayerGui")
+local HttpRequest = (syn and syn.request) or http_request or request
+
+local MEMORY_FILE = "edith_memory.json"
+local CONNOR_MEMORY_FILE = "connor_memory.json"
+local CREDENTIALS_FILE = "edith_credentials.json"
+local MemoryHistory = {}
+local ConnorHistory = {}
+local Credentials = {}
+
+local function LoadLocalData(fileName, fallback)
+    if not (readfile and isfile) then return fallback end
+    local ok, raw = pcall(function()
+        if isfile(fileName) then return readfile(fileName) end
+        return nil
+    end)
+    if not ok or type(raw) ~= "string" or raw == "" then return fallback end
+    local decodeOK, data = pcall(function() return HttpService:JSONDecode(raw) end)
+    if decodeOK and type(data) == "table" then return data end
+    return fallback
+end
+
+local function SaveLocalData(fileName, data)
+    if not writefile then return false end
+    local ok, encoded = pcall(function() return HttpService:JSONEncode(data) end)
+    if not ok then return false end
+    return pcall(function() writefile(fileName, encoded) end)
+end
+
+MemoryHistory = LoadLocalData(MEMORY_FILE, {})
+ConnorHistory = LoadLocalData(CONNOR_MEMORY_FILE, {})
+if type(ConnorHistory) ~= "table" then ConnorHistory = {} end
+Credentials = LoadLocalData(CREDENTIALS_FILE, {})
+CONFIG.FishSpeed = math.clamp(tonumber(Credentials.SpeechSpeed) or CONFIG.FishSpeed, 0.8, 1.5)
+if type(MemoryHistory) ~= "table" then MemoryHistory = {} end
+if type(Credentials) ~= "table" then Credentials = {} end
+
+local function AddMemory(role, content)
+    if type(content) ~= "string" or content == "" then return end
+    table.insert(MemoryHistory, { role = role, content = string.sub(content, 1, 2500) })
+    while #MemoryHistory > CONFIG.MaxMemoryMessages do
+        table.remove(MemoryHistory, 1)
+    end
+    SaveLocalData(MEMORY_FILE, MemoryHistory)
+end
+
+local old = PlayerGui:FindFirstChild("EDITH_COMPACT")
+if old then old:Destroy() end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "EDITH_COMPACT"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.Parent = PlayerGui
+
+local Main = Instance.new("Frame")
+Main.Name = "Main"
+Main.Size = UDim2.new(0, 260, 0, 315)
+Main.Position = UDim2.new(0.5, -117, 0.5, -142)
+Main.BackgroundColor3 = Color3.fromRGB(13, 18, 27)
+Main.BorderSizePixel = 0
+Main.Parent = ScreenGui
+local MainScale = Instance.new("UIScale")
+MainScale.Scale = 0.90 -- компактнее на экране телефона, внутренняя разметка сохранена
+MainScale.Parent = Main
+Instance.new("UICorner", Main).CornerRadius = UDim.new(0, 8)
+local MainStroke = Instance.new("UIStroke")
+MainStroke.Color = Color3.fromRGB(35, 150, 190)
+MainStroke.Thickness = 1
+MainStroke.Parent = Main
+
+local Top = Instance.new("Frame")
+Top.Name = "Top"
+Top.Size = UDim2.new(1, 0, 0, 28)
+Top.BackgroundColor3 = Color3.fromRGB(19, 30, 44)
+Top.BorderSizePixel = 0
+Top.Parent = Main
+Instance.new("UICorner", Top).CornerRadius = UDim.new(0, 8)
+
+local Title = Instance.new("TextLabel")
+Title.Size = UDim2.new(1, -76, 1, 0)
+Title.Position = UDim2.new(0, 8, 0, 0)
+Title.BackgroundTransparency = 1
+Title.Text = "Э.Д.И.Т. // КОМПАКТ"
+Title.TextColor3 = Color3.fromRGB(100, 210, 245)
+Title.Font = Enum.Font.GothamBold
+Title.TextSize = 10
+Title.TextXAlignment = Enum.TextXAlignment.Left
+Title.Parent = Top
+
+local Minimize = Instance.new("TextButton")
+Minimize.Size = UDim2.new(0, 20, 0, 20)
+Minimize.Position = UDim2.new(1, -47, 0, 4)
+Minimize.BackgroundColor3 = Color3.fromRGB(35, 85, 110)
+Minimize.Text = "—"
+Minimize.TextColor3 = Color3.new(1, 1, 1)
+Minimize.Font = Enum.Font.GothamBold
+Minimize.TextSize = 12
+Minimize.Parent = Top
+Instance.new("UICorner", Minimize).CornerRadius = UDim.new(0, 4)
+
+local Close = Instance.new("TextButton")
+Close.Size = UDim2.new(0, 20, 0, 20)
+Close.Position = UDim2.new(1, -23, 0, 4)
+Close.BackgroundColor3 = Color3.fromRGB(120, 40, 48)
+Close.Text = "X"
+Close.TextColor3 = Color3.new(1, 1, 1)
+Close.Font = Enum.Font.GothamBold
+Close.TextSize = 10
+Close.Parent = Top
+Instance.new("UICorner", Close).CornerRadius = UDim.new(0, 4)
+Close.MouseButton1Click:Connect(function() ScreenGui:Destroy() end)
+
+local FULL_SIZE = UDim2.new(0, 260, 0, 315)
+local minimized = false
+local activeTab = "chat"
+local ChatTab, PlayersTab, MemoryTab, ConnorTab, ChatPanel, PlayersPanel, MemoryPanel, ConnorPanel
+local savedPosition = Main.Position
+Minimize.MouseButton1Click:Connect(function()
+    minimized = not minimized
+    if minimized then
+        savedPosition = Main.Position
+        ChatTab.Visible = false
+        PlayersTab.Visible = false
+        MemoryTab.Visible = false
+        ConnorTab.Visible = false
+        ChatPanel.Visible = false
+        PlayersPanel.Visible = false
+        MemoryPanel.Visible = false
+        ConnorPanel.Visible = false
+        Main.Size = UDim2.new(0, 170, 0, 32)
+        Title.Text = "Э.Д.И.Т. // СВЁРНУТО"
+        Minimize.Text = "□"
+    else
+        Main.Size = FULL_SIZE
+        Main.Position = savedPosition
+        ChatTab.Visible = true
+        PlayersTab.Visible = true
+        MemoryTab.Visible = true
+        ConnorTab.Visible = true
+        ChatPanel.Visible = activeTab == "chat"
+        PlayersPanel.Visible = activeTab == "players"
+        MemoryPanel.Visible = activeTab == "memory"
+        ConnorPanel.Visible = activeTab == "connor"
+        Title.Text = "Э.Д.И.Т. // КОМПАКТ"
+        Minimize.Text = "—"
+    end
+end)
+
+-- Перетаскивание окна пальцем или мышью.
+local dragging, dragStart, startPos = false, nil, nil
+Top.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPos = Main.Position
+    end
+end)
+UIS.InputChanged:Connect(function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        local delta = input.Position - dragStart
+        Main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        if minimized then savedPosition = Main.Position end
+    end
+end)
+UIS.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = false
+    end
+end)
+
+local function MakeButton(parent, text, x, y, w, h, color)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(0, w, 0, h)
+    b.Position = UDim2.new(0, x, 0, y)
+    b.BackgroundColor3 = color or Color3.fromRGB(22, 103, 137)
+    b.Text = text
+    b.TextColor3 = Color3.new(1, 1, 1)
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 9
+    b.Parent = parent
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 4)
+    return b
+end
+
+local function MakeInput(parent, placeholder, y)
+    local box = Instance.new("TextBox")
+    box.Size = UDim2.new(1, -16, 0, 25)
+    box.Position = UDim2.new(0, 8, 0, y)
+    box.BackgroundColor3 = Color3.fromRGB(22, 28, 38)
+    box.TextColor3 = Color3.fromRGB(240, 245, 255)
+    box.PlaceholderColor3 = Color3.fromRGB(100, 115, 135)
+    box.PlaceholderText = placeholder
+    box.Text = ""
+    box.ClearTextOnFocus = false
+    box.TextSize = 10
+    box.Font = Enum.Font.Gotham
+    box.TextXAlignment = Enum.TextXAlignment.Left
+    box.Parent = parent
+    Instance.new("UICorner", box).CornerRadius = UDim.new(0, 4)
+    return box
+end
+
+ChatTab = MakeButton(Main, "ЧАТ", 5, 32, 59, 20)
+PlayersTab = MakeButton(Main, "ИГРОКИ", 67, 32, 59, 20)
+MemoryTab = MakeButton(Main, "ПАМЯТЬ", 129, 32, 59, 20)
+ConnorTab = MakeButton(Main, "КОННОР", 191, 32, 64, 20)
+
+ChatPanel = Instance.new("Frame")
+ChatPanel.Name = "ChatPanel"
+ChatPanel.Size = UDim2.new(1, 0, 0, 257)
+ChatPanel.Position = UDim2.new(0, 0, 0, 56)
+ChatPanel.BackgroundTransparency = 1
+ChatPanel.Parent = Main
+
+PlayersPanel = Instance.new("Frame")
+PlayersPanel.Name = "PlayersPanel"
+PlayersPanel.Size = UDim2.new(1, 0, 0, 257)
+PlayersPanel.Position = UDim2.new(0, 0, 0, 56)
+PlayersPanel.BackgroundTransparency = 1
+PlayersPanel.Visible = false
+PlayersPanel.Parent = Main
+
+MemoryPanel = Instance.new("Frame")
+MemoryPanel.Name = "MemoryPanel"
+MemoryPanel.Size = UDim2.new(1, 0, 0, 257)
+MemoryPanel.Position = UDim2.new(0, 0, 0, 56)
+MemoryPanel.BackgroundTransparency = 1
+MemoryPanel.Visible = false
+MemoryPanel.Parent = Main
+
+ConnorPanel = Instance.new("Frame")
+ConnorPanel.Name = "ConnorPanel"
+ConnorPanel.Size = UDim2.new(1, 0, 0, 257)
+ConnorPanel.Position = UDim2.new(0, 0, 0, 56)
+ConnorPanel.BackgroundTransparency = 1
+ConnorPanel.Visible = false
+ConnorPanel.Parent = Main
+
+local GroqKeyBox = MakeInput(ChatPanel, "Ключ Грок...", 0)
+local ModelBox = MakeInput(ChatPanel, "Модель", 23)
+ModelBox.Text = CONFIG.DefaultModel
+local FishKeyBox = MakeInput(ChatPanel, "Ключ Фиш Аудио...", 46)
+local FishVoiceBox = MakeInput(ChatPanel, "Идентификатор голоса Фиш...", 69)
+
+-- Восстановление сохранённых настроек при запуске.
+GroqKeyBox.Text = tostring(Credentials.GroqKey or "")
+FishKeyBox.Text = tostring(Credentials.FishKey or "")
+FishVoiceBox.Text = tostring(Credentials.FishVoiceID or "")
+ModelBox.Text = tostring(Credentials.Model or CONFIG.DefaultModel)
+
+local function SaveCredentials()
+    Credentials = {
+        GroqKey = GroqKeyBox.Text:gsub("^%s+", ""):gsub("%s+$", ""),
+        FishKey = FishKeyBox.Text:gsub("^%s+", ""):gsub("%s+$", ""),
+        FishVoiceID = FishVoiceBox.Text:gsub("^%s+", ""):gsub("%s+$", ""),
+        ConnorFishVoiceID = tostring(Credentials.ConnorFishVoiceID or ""),
+        SpeechSpeed = CONFIG.FishSpeed,
+        Model = ModelBox.Text:gsub("^%s+", ""):gsub("%s+$", ""),
+    }
+    if Credentials.Model == "" then Credentials.Model = CONFIG.DefaultModel end
+    return SaveLocalData(CREDENTIALS_FILE, Credentials)
+end
+
+-- Автосохранение после редактирования поля; также сохраняем перед каждым запросом.
+for _, box in ipairs({GroqKeyBox, ModelBox, FishKeyBox, FishVoiceBox}) do
+    box.FocusLost:Connect(function() SaveCredentials() end)
+end
+
+local Status = Instance.new("TextLabel")
+Status.Size = UDim2.new(1, -16, 0, 12)
+Status.Position = UDim2.new(0, 8, 0, 92)
+Status.BackgroundTransparency = 1
+Status.Text = "ГОТОВ"
+Status.TextColor3 = Color3.fromRGB(220, 180, 90)
+Status.Font = Enum.Font.GothamBold
+Status.TextSize = 9
+Status.TextXAlignment = Enum.TextXAlignment.Left
+Status.Parent = ChatPanel
+
+local OutputScroll = Instance.new("ScrollingFrame")
+OutputScroll.Size = UDim2.new(1, -16, 0, 82)
+OutputScroll.Position = UDim2.new(0, 8, 0, 106)
+OutputScroll.BackgroundColor3 = Color3.fromRGB(18, 24, 32)
+OutputScroll.BorderSizePixel = 0
+OutputScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+OutputScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+OutputScroll.ScrollBarThickness = 3
+OutputScroll.Parent = ChatPanel
+Instance.new("UICorner", OutputScroll).CornerRadius = UDim.new(0, 4)
+
+local OutputText = Instance.new("TextLabel")
+OutputText.Size = UDim2.new(1, -8, 1, 0)
+OutputText.Position = UDim2.new(0, 4, 0, 4)
+OutputText.BackgroundTransparency = 1
+OutputText.TextColor3 = Color3.fromRGB(210, 225, 235)
+OutputText.Text = "Система загружена, сэр."
+OutputText.Font = Enum.Font.Gotham
+OutputText.TextSize = 10
+OutputText.TextWrapped = true
+OutputText.TextXAlignment = Enum.TextXAlignment.Left
+OutputText.TextYAlignment = Enum.TextYAlignment.Top
+OutputText.Parent = OutputScroll
+
+local ChatBox = MakeInput(ChatPanel, "Сообщение...", 192)
+local SendBtn = MakeButton(ChatPanel, "ОТПРАВИТЬ", 8, 218, 76, 21)
+local VoiceBtn = MakeButton(ChatPanel, "ОЗВУЧИТЬ", 90, 218, 76, 21)
+local StopBtn = MakeButton(ChatPanel, "СТОП", 172, 218, 80, 21, Color3.fromRGB(130, 48, 55))
+
+local PlayerStatus = Instance.new("TextLabel")
+PlayerStatus.Size = UDim2.new(0, 150, 0, 18)
+PlayerStatus.Position = UDim2.new(0, 8, 0, 0)
+PlayerStatus.BackgroundTransparency = 1
+PlayerStatus.Text = "ИГРОКИ: 0"
+PlayerStatus.TextColor3 = Color3.fromRGB(220, 180, 90)
+PlayerStatus.Font = Enum.Font.GothamBold
+PlayerStatus.TextSize = 9
+PlayerStatus.TextXAlignment = Enum.TextXAlignment.Left
+PlayerStatus.Parent = PlayersPanel
+
+local MySkinButton = MakeButton(PlayersPanel, "МОЙ СКИН", 168, 0, 84, 20)
+local PlayerScroll = Instance.new("ScrollingFrame")
+PlayerScroll.Size = UDim2.new(1, -16, 0, 192)
+PlayerScroll.Position = UDim2.new(0, 8, 0, 24)
+PlayerScroll.BackgroundColor3 = Color3.fromRGB(18, 24, 32)
+PlayerScroll.BorderSizePixel = 0
+PlayerScroll.ScrollBarThickness = 3
+PlayerScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+PlayerScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+PlayerScroll.Parent = PlayersPanel
+Instance.new("UICorner", PlayerScroll).CornerRadius = UDim.new(0, 4)
+local PlayerListLayout = Instance.new("UIListLayout")
+PlayerListLayout.Padding = UDim.new(0, 4)
+PlayerListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+PlayerListLayout.Parent = PlayerScroll
+local PlayerListPadding = Instance.new("UIPadding")
+PlayerListPadding.PaddingTop = UDim.new(0, 5)
+PlayerListPadding.PaddingLeft = UDim.new(0, 5)
+PlayerListPadding.PaddingRight = UDim.new(0, 5)
+PlayerListPadding.Parent = PlayerScroll
+
+local PlayerHint = Instance.new("TextLabel")
+PlayerHint.Size = UDim2.new(1, -16, 0, 25)
+PlayerHint.Position = UDim2.new(0, 8, 0, 221)
+PlayerHint.BackgroundTransparency = 1
+PlayerHint.Text = "Нажмите на ник дважды для анализа аватара."
+PlayerHint.TextColor3 = Color3.fromRGB(125, 155, 175)
+PlayerHint.Font = Enum.Font.Gotham
+PlayerHint.TextSize = 8
+PlayerHint.TextWrapped = true
+PlayerHint.TextXAlignment = Enum.TextXAlignment.Left
+PlayerHint.Parent = PlayersPanel
+
+
+-- Вкладка памяти: ключи API и история диалогов сохраняются локально.
+local MemoryTitle = Instance.new("TextLabel")
+MemoryTitle.Size = UDim2.new(1, -16, 0, 17)
+MemoryTitle.Position = UDim2.new(0, 8, 0, 0)
+MemoryTitle.BackgroundTransparency = 1
+MemoryTitle.Text = "КЛЮЧИ И ПАМЯТЬ Э.Д.И.Т."
+MemoryTitle.TextColor3 = Color3.fromRGB(100, 210, 245)
+MemoryTitle.Font = Enum.Font.GothamBold
+MemoryTitle.TextSize = 9
+MemoryTitle.TextXAlignment = Enum.TextXAlignment.Left
+MemoryTitle.Parent = MemoryPanel
+
+local CredentialInfo = Instance.new("TextLabel")
+CredentialInfo.Size = UDim2.new(1, -16, 0, 55)
+CredentialInfo.Position = UDim2.new(0, 8, 0, 22)
+CredentialInfo.BackgroundTransparency = 1
+CredentialInfo.Text = "Ключ Грок, ключ Фиш Аудио, идентификатор голоса и выбранная модель сохраняются на устройстве. После перезапуска они загрузятся автоматически."
+CredentialInfo.TextColor3 = Color3.fromRGB(175, 195, 210)
+CredentialInfo.Font = Enum.Font.Gotham
+CredentialInfo.TextSize = 9
+CredentialInfo.TextWrapped = true
+CredentialInfo.TextXAlignment = Enum.TextXAlignment.Left
+CredentialInfo.TextYAlignment = Enum.TextYAlignment.Top
+CredentialInfo.Parent = MemoryPanel
+
+local SaveCredentialsBtn = MakeButton(MemoryPanel, "СОХРАНИТЬ КЛЮЧИ", 8, 82, 150, 22)
+local ClearCredentialsBtn = MakeButton(MemoryPanel, "УДАЛИТЬ КЛЮЧИ", 164, 82, 88, 22, Color3.fromRGB(105, 55, 60))
+
+local ArchiveStatus = Instance.new("TextLabel")
+ArchiveStatus.Size = UDim2.new(1, -16, 0, 30)
+ArchiveStatus.Position = UDim2.new(0, 8, 0, 109)
+ArchiveStatus.BackgroundTransparency = 1
+ArchiveStatus.Text = "Ключи: " .. ((Credentials.GroqKey or "") ~= "" and "Грок ✓" or "Грок —") .. " | " .. ((Credentials.FishKey or "") ~= "" and "Фиш ✓" or "Фиш —") .. "\nФрагментов памяти: " .. tostring(#MemoryHistory)
+ArchiveStatus.TextColor3 = Color3.fromRGB(220, 180, 90)
+ArchiveStatus.Font = Enum.Font.Gotham
+ArchiveStatus.TextSize = 9
+ArchiveStatus.TextWrapped = true
+ArchiveStatus.TextXAlignment = Enum.TextXAlignment.Left
+ArchiveStatus.Parent = MemoryPanel
+
+local ClearMemoryBtn = MakeButton(MemoryPanel, "ОЧИСТИТЬ ИСТОРИЮ ДИАЛОГА", 8, 148, 244, 22, Color3.fromRGB(105, 55, 60))
+
+-- Скорость озвучки регулируется прямо в меню и сохраняется локально.
+local SpeedTitle = Instance.new("TextLabel")
+SpeedTitle.Size = UDim2.new(0, 125, 0, 20)
+SpeedTitle.Position = UDim2.new(0, 8, 0, 184)
+SpeedTitle.BackgroundTransparency = 1
+SpeedTitle.Text = "СКОРОСТЬ ГОЛОСА"
+SpeedTitle.TextColor3 = Color3.fromRGB(175, 195, 210)
+SpeedTitle.Font = Enum.Font.GothamBold
+SpeedTitle.TextSize = 9
+SpeedTitle.TextXAlignment = Enum.TextXAlignment.Left
+SpeedTitle.Parent = MemoryPanel
+
+local SpeedValue = Instance.new("TextLabel")
+SpeedValue.Size = UDim2.new(0, 48, 0, 22)
+SpeedValue.Position = UDim2.new(0, 148, 0, 183)
+SpeedValue.BackgroundTransparency = 1
+SpeedValue.TextColor3 = Color3.fromRGB(100, 210, 245)
+SpeedValue.Font = Enum.Font.GothamBold
+SpeedValue.TextSize = 10
+SpeedValue.Parent = MemoryPanel
+
+local SpeedDown = MakeButton(MemoryPanel, "−", 202, 183, 22, 22, Color3.fromRGB(55, 75, 95))
+local SpeedUp = MakeButton(MemoryPanel, "+", 228, 183, 22, 22, Color3.fromRGB(22, 103, 137))
+local SpeedHint = Instance.new("TextLabel")
+SpeedHint.Size = UDim2.new(1, -16, 0, 24)
+SpeedHint.Position = UDim2.new(0, 8, 0, 209)
+SpeedHint.BackgroundTransparency = 1
+SpeedHint.Text = "0,8 — медленнее · 1,5 — быстрее. Изменение сохранится автоматически."
+SpeedHint.TextColor3 = Color3.fromRGB(125, 155, 175)
+SpeedHint.Font = Enum.Font.Gotham
+SpeedHint.TextSize = 8
+SpeedHint.TextWrapped = true
+SpeedHint.TextXAlignment = Enum.TextXAlignment.Left
+SpeedHint.Parent = MemoryPanel
+
+local function UpdateSpeedDisplay()
+    SpeedValue.Text = string.format("%.1f×", CONFIG.FishSpeed):gsub("%.", ",")
+end
+local function ChangeSpeechSpeed(delta)
+    CONFIG.FishSpeed = math.clamp(math.floor((CONFIG.FishSpeed + delta) * 10 + 0.5) / 10, 0.8, 1.5)
+    SaveCredentials()
+    UpdateSpeedDisplay()
+end
+SpeedDown.MouseButton1Click:Connect(function() ChangeSpeechSpeed(-0.1) end)
+SpeedUp.MouseButton1Click:Connect(function() ChangeSpeechSpeed(0.1) end)
+UpdateSpeedDisplay()
+
+local function RefreshArchive()
+    local groqSaved = type(Credentials.GroqKey) == "string" and Credentials.GroqKey ~= ""
+    local fishSaved = type(Credentials.FishKey) == "string" and Credentials.FishKey ~= ""
+    ArchiveStatus.Text = "Ключи: Грок " .. (groqSaved and "✓" or "—") .. " | Фиш Аудио " .. (fishSaved and "✓" or "—") .. "\nФрагментов памяти: " .. tostring(#MemoryHistory)
+end
+
+SaveCredentialsBtn.MouseButton1Click:Connect(function()
+    local saved = SaveCredentials()
+    RefreshArchive()
+    ArchiveStatus.Text = saved and "Ключи и настройки сохранены на устройстве.\nПосле перезапуска вставлять их заново не потребуется." or "Не удалось сохранить. Проверьте поддержку файловых функций исполнителем."
+end)
+
+ClearCredentialsBtn.MouseButton1Click:Connect(function()
+    Credentials = { SpeechSpeed = CONFIG.FishSpeed, ConnorFishVoiceID = "" }
+    GroqKeyBox.Text = ""
+    FishKeyBox.Text = ""
+    FishVoiceBox.Text = ""
+    ModelBox.Text = CONFIG.DefaultModel
+    local ok = SaveLocalData(CREDENTIALS_FILE, Credentials)
+    RefreshArchive()
+    ArchiveStatus.Text = ok and "Сохранённые ключи удалены." or "Не удалось обновить файл настроек."
+end)
+
+ClearMemoryBtn.MouseButton1Click:Connect(function()
+    MemoryHistory = {}
+    SaveLocalData(MEMORY_FILE, MemoryHistory)
+    RefreshArchive()
+    ArchiveStatus.Text = "История диалогов очищена."
+end)
+
+local function SetStatus(txt, col)
+    Status.Text = txt
+    Status.TextColor3 = col or Color3.fromRGB(220, 180, 90)
+end
+
+local function SwitchTab(which)
+    activeTab = which
+    local isChat = which == "chat"
+    local isPlayers = which == "players"
+    local isConnor = which == "connor"
+    if not minimized then
+        ChatPanel.Visible = isChat
+        PlayersPanel.Visible = isPlayers
+        MemoryPanel.Visible = which == "memory"
+        ConnorPanel.Visible = isConnor
+    end
+    ChatTab.BackgroundColor3 = isChat and Color3.fromRGB(22, 103, 137) or Color3.fromRGB(28, 43, 57)
+    PlayersTab.BackgroundColor3 = isPlayers and Color3.fromRGB(22, 103, 137) or Color3.fromRGB(28, 43, 57)
+    MemoryTab.BackgroundColor3 = (which == "memory") and Color3.fromRGB(22, 103, 137) or Color3.fromRGB(28, 43, 57)
+    ConnorTab.BackgroundColor3 = isConnor and Color3.fromRGB(22, 103, 137) or Color3.fromRGB(28, 43, 57)
+end
+ChatTab.MouseButton1Click:Connect(function() SwitchTab("chat") end)
+MemoryTab.MouseButton1Click:Connect(function() SwitchTab("memory") end)
+ConnorTab.MouseButton1Click:Connect(function() SwitchTab("connor") end)
+
+-- Принудительная русификация ответа: удаляем ссылки и заменяем латиницу кириллицей.
+local LatinToCyrillic = {
+    A="А",B="Б",C="К",D="Д",E="Е",F="Ф",G="Г",H="Х",I="И",J="Дж",K="К",L="Л",M="М",N="Н",O="О",P="П",Q="К",R="Р",S="С",T="Т",U="У",V="В",W="В",X="Кс",Y="Й",Z="З",
+    a="а",b="б",c="к",d="д",e="е",f="ф",g="г",h="х",i="и",j="дж",k="к",l="л",m="м",n="н",o="о",p="п",q="к",r="р",s="с",t="т",u="у",v="в",w="в",x="кс",y="й",z="з"
+}
+local function RussianOnly(text)
+    text = tostring(text or "")
+    text = text:gsub("https?://%S+", "ссылка скрыта")
+    text = text:gsub("www%.[^%s]+", "ссылка скрыта")
+    text = text:gsub("[%w%.%-%_]+@[%w%.%-]+", "адрес скрыт")
+    text = text:gsub("[%a]", function(ch) return LatinToCyrillic[ch] or "" end)
+    return text
+end
+
+local function NormalizePunctuation(text)
+    text = RussianOnly(text):gsub("%s+$", "")
+    text = text:gsub("([?!])(%s*)", function(mark, spaces)
+        return mark .. "." .. spaces
+    end)
+    local last = text:sub(-1)
+    if last == "?" or last == "!" then
+        text = text .. "."
+    elseif last ~= "." then
+        text = text .. "."
+    end
+    return text
+end
+
+local LastResponse = ""
+local CurrentSound = nil
+local SpeechToken = 0
+local RequestToken = 0
+local analyzing = false
+local function StopFish()
+    SpeechToken = SpeechToken + 1
+    if CurrentSound then
+        pcall(function() CurrentSound:Stop(); CurrentSound:Destroy() end)
+        CurrentSound = nil
+    end
+end
+
+local function SendGroq(msg)
+    SaveCredentials()
+    if not HttpRequest then return false, "Нет HTTP-функции исполнителя" end
+    local key = GroqKeyBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+    if key == "" then return false, "Введите ключ Грок" end
+    local model = ModelBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+    if model == "" then model = CONFIG.DefaultModel end
+
+    local body = HttpService:JSONEncode({
+        model = model,
+        messages = (function()
+            local history = { { role = "system", content = SYSTEM_PROMPT } }
+            local first = math.max(1, #MemoryHistory - 5)
+            for i = first, #MemoryHistory do
+                local item = MemoryHistory[i]
+                if type(item) == "table" and (item.role == "user" or item.role == "assistant") and type(item.content) == "string" then
+                    table.insert(history, { role = item.role, content = item.content })
+                end
+            end
+            table.insert(history, { role = "user", content = msg })
+            return history
+        end)(),
+        temperature = CONFIG.Temperature,
+        max_tokens = CONFIG.MaxTokens,
+        stream = false
+    })
+    local success, res = pcall(function()
+        return HttpRequest({
+            Url = CONFIG.GroqEndpoint,
+            Method = "POST",
+            Headers = { ["Content-Type"] = "application/json", ["Authorization"] = "Bearer " .. key },
+            Body = body
+        })
+    end)
+    if not success or not res then return false, "Ошибка сети Грок" end
+    local decodeOK, decoded = pcall(function() return HttpService:JSONDecode(res.Body) end)
+    if not decodeOK then return false, "Грок вернул некорректный ответ" end
+    local statusCode = tonumber(res.StatusCode) or 0
+    if statusCode >= 200 and statusCode < 300 then
+        local answer = decoded.choices and decoded.choices[1] and decoded.choices[1].message and decoded.choices[1].message.content
+        if type(answer) ~= "string" or answer == "" then return false, "Получен пустой ответ" end
+        return true, answer
+    end
+    local err = decoded.error and decoded.error.message or ("Ошибка " .. tostring(statusCode))
+    return false, RussianOnly(err)
+end
+
+local function PlayFish(txt)
+    SaveCredentials()
+    if not HttpRequest then return false, "Нет HTTP-функции исполнителя" end
+    if not writefile then return false, "Исполнитель не поддерживает сохранение файлов" end
+    local fKey = FishKeyBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+    local vId = FishVoiceBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+    if fKey == "" then return false, "Введите ключ Фиш Аудио" end
+    if vId == "" then return false, "Введите идентификатор голоса" end
+    if type(txt) ~= "string" or txt:gsub("%s+", "") == "" then return false, "Нет текста для озвучки" end
+
+    StopFish()
+    local myToken = SpeechToken
+    SetStatus("ФИШ: ГЕНЕРАЦИЯ...", Color3.fromRGB(230, 190, 90))
+    local payload = {
+        text = string.sub(txt, 1, 1800),
+        reference_id = vId,
+        format = CONFIG.FishFormat,
+        prosody = { speed = math.clamp(tonumber(CONFIG.FishSpeed) or 1.0, 0.8, 1.5) }
+    }
+    local requestOK, res = pcall(function()
+        return HttpRequest({
+            Url = CONFIG.FishEndpoint,
+            Method = "POST",
+            Headers = { ["Content-Type"] = "application/json", ["Authorization"] = "Bearer " .. fKey, ["model"] = CONFIG.FishModel },
+            Body = HttpService:JSONEncode(payload)
+        })
+    end)
+    if not requestOK or not res then return false, "Сетевая ошибка Фиш Аудио" end
+    local statusCode = tonumber(res.StatusCode) or 0
+    if statusCode < 200 or statusCode >= 300 then
+        local detail = tostring(res.Body or "")
+        local decodeOK, decoded = pcall(function() return HttpService:JSONDecode(detail) end)
+        if decodeOK and decoded then detail = decoded.message or (decoded.error and decoded.error.message) or detail end
+        return false, "Фиш Аудио: ошибка " .. tostring(statusCode) .. ": " .. string.sub(RussianOnly(detail), 1, 150)
+    end
+    local audioData = res.Body
+    if type(audioData) ~= "string" or #audioData < 100 then return false, "Получен пустой аудиофайл" end
+    if myToken ~= SpeechToken then return false, "Озвучка отменена" end
+
+    local fileName = "edith_fish_" .. tostring(math.random(100000, 999999)) .. ".mp3"
+    local writeOK, writeErr = pcall(function() writefile(fileName, audioData) end)
+    if not writeOK then return false, "Не удалось сохранить аудио: " .. tostring(writeErr) end
+    local assetFunction = getcustomasset or getsynasset
+    if not assetFunction then return false, "Нет функции загрузки локального аудио" end
+    local assetOK, assetId = pcall(function() return assetFunction(fileName) end)
+    if not assetOK or type(assetId) ~= "string" then return false, "Не удалось загрузить локальный МП3" end
+    if myToken ~= SpeechToken then return false, "Озвучка отменена" end
+
+    local sound = Instance.new("Sound")
+    sound.Name = "EDITH_FishVoice"
+    sound.SoundId = assetId
+    sound.Volume = 1
+    sound.Parent = SoundService
+    CurrentSound = sound
+    local playOK = pcall(function() sound:Play() end)
+    if not playOK then sound:Destroy(); CurrentSound = nil; return false, "Ошибка запуска аудио" end
+    sound.Ended:Connect(function()
+        if CurrentSound == sound then CurrentSound = nil end
+        pcall(function() sound:Destroy() end)
+    end)
+    return true, "Озвучка запущена"
+end
+
+local function DisplayAndSpeak(answer, prefix, requestId)
+    if requestId and requestId ~= RequestToken then return end
+    LastResponse = NormalizePunctuation(answer)
+    OutputText.Text = OutputText.Text .. "\n\n[Э.Д.И.Т.]: " .. LastResponse
+    task.spawn(function()
+        if requestId and requestId ~= RequestToken then return end
+        local voiceOK, voiceResult = PlayFish(LastResponse)
+        if requestId and requestId ~= RequestToken then return end
+        if voiceOK then
+            SetStatus("ФИШ: ВОСПРОИЗВЕДЕНИЕ", Color3.fromRGB(90, 230, 145))
+        else
+            SetStatus("ОТВЕТ ГОТОВ / ОШИБКА ОЗВУЧКИ", Color3.fromRGB(255, 170, 80))
+            OutputText.Text = OutputText.Text .. "\n[Озвучка]: " .. RussianOnly(tostring(voiceResult))
+        end
+    end)
+end
+
+SendBtn.MouseButton1Click:Connect(function()
+    local msg = ChatBox.Text
+    if msg == "" then return end
+    RequestToken = RequestToken + 1
+    local thisRequest = RequestToken
+    analyzing = false
+    StopFish()
+    SetStatus("ДУМАЕТ...", Color3.fromRGB(230, 190, 90))
+    OutputText.Text = OutputText.Text .. "\n\n[ВЫ]: " .. msg
+    ChatBox.Text = ""
+    task.spawn(function()
+        local ok, res = SendGroq(msg)
+        if thisRequest ~= RequestToken then return end
+        if ok then
+            AddMemory("user", msg)
+            AddMemory("assistant", NormalizePunctuation(res))
+            DisplayAndSpeak(res, nil, thisRequest)
+        else
+            SetStatus("ОШИБКА СВЯЗИ", Color3.fromRGB(255, 90, 90))
+            OutputText.Text = OutputText.Text .. "\n\n[Ошибка]: " .. RussianOnly(tostring(res))
+        end
+    end)
+end)
+
+StopBtn.MouseButton1Click:Connect(function()
+    RequestToken = RequestToken + 1
+    analyzing = false
+    StopFish()
+    SetStatus("ОТМЕНЕНО", Color3.fromRGB(220, 180, 90))
+    OutputText.Text = OutputText.Text .. "\n\n[СИСТЕМА]: Запрос и озвучка остановлены, сэр."
+end)
+
+VoiceBtn.MouseButton1Click:Connect(function()
+    local textToSpeak = LastResponse ~= "" and LastResponse or ChatBox.Text
+    if textToSpeak == "" then SetStatus("НЕТ ТЕКСТА ДЛЯ ОЗВУЧКИ", Color3.fromRGB(255, 170, 80)); return end
+    RequestToken = RequestToken + 1
+    local thisRequest = RequestToken
+    task.spawn(function()
+        local ok, result = PlayFish(NormalizePunctuation(textToSpeak))
+        if thisRequest ~= RequestToken then return end
+        if ok then SetStatus("ФИШ: ВОСПРОИЗВЕДЕНИЕ", Color3.fromRGB(90, 230, 145))
+        else SetStatus("ОШИБКА ОЗВУЧКИ", Color3.fromRGB(255, 90, 90)); OutputText.Text = OutputText.Text .. "\n\n[Озвучка]: " .. RussianOnly(tostring(result)) end
+    end)
+end)
+
+-- Получение названий надетых предметов через сведения об аватаре и каталог Роблокс.
+local function AddAsset(items, seen, assetId, kind)
+    local id = tonumber(assetId)
+    if id and id > 0 and not seen[id] then
+        seen[id] = true
+        table.insert(items, { id = id, kind = kind or "предмет" })
+    end
+end
+
+local function GetAppearanceInfo(target)
+    local result = {}
+    local character = target.Character
+    if not character then return "Персонаж сейчас не загружен." end
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if not humanoid then return "Не удалось найти описание персонажа." end
+
+    local distanceText = target == Player and "это ваш аватар" or "неизвестно"
+    local myChar = Player.Character
+    local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    local targetRoot = character:FindFirstChild("HumanoidRootPart")
+    if target ~= Player and myRoot and targetRoot then
+        distanceText = tostring(math.floor((myRoot.Position - targetRoot.Position).Magnitude + 0.5)) .. " студов"
+    end
+    table.insert(result, "Расстояние: " .. distanceText)
+    local rigType = humanoid.RigType
+    if rigType == Enum.HumanoidRigType.R6 then
+        table.insert(result, "Тип персонажа: классический блочный Р6.")
+    elseif rigType == Enum.HumanoidRigType.R15 then
+        table.insert(result, "Тип персонажа: Р15.")
+    end
+
+    local descOK, desc = pcall(function() return humanoid:GetAppliedDescription() end)
+    if not descOK or not desc then
+        table.insert(result, "Описание внешности получить не удалось.")
+        return table.concat(result, "\n")
+    end
+
+    local assets, seen = {}, {}
+    AddAsset(assets, seen, desc.Shirt, "рубашка")
+    AddAsset(assets, seen, desc.Pants, "штаны")
+    AddAsset(assets, seen, desc.GraphicTShirt, "футболка")
+    AddAsset(assets, seen, desc.Face, "лицо")
+    AddAsset(assets, seen, desc.Head, "голова")
+    AddAsset(assets, seen, desc.Torso, "торс")
+    AddAsset(assets, seen, desc.LeftArm, "левая рука")
+    AddAsset(assets, seen, desc.RightArm, "правая рука")
+    AddAsset(assets, seen, desc.LeftLeg, "левая нога")
+    AddAsset(assets, seen, desc.RightLeg, "правая нога")
+
+    pcall(function()
+        for _, accessory in ipairs(desc:GetAccessories(true)) do
+            AddAsset(assets, seen, accessory.AssetId, "аксессуар")
+            if #assets >= CONFIG.MaxAppearanceItems then break end
+        end
+    end)
+
+    table.insert(result, "Предметы аватара:")
+    if #assets == 0 then table.insert(result, "Не удалось получить идентификаторы надетых предметов.") end
+    local count = math.min(#assets, CONFIG.MaxAppearanceItems)
+    for i = 1, count do
+        local item = assets[i]
+        local itemName = nil
+        local infoOK, info = pcall(function()
+            return MarketplaceService:GetProductInfo(item.id, Enum.InfoType.Asset)
+        end)
+        if infoOK and info and type(info.Name) == "string" then itemName = info.Name end
+        if itemName then
+            table.insert(result, item.kind .. ": " .. itemName .. " (номер " .. tostring(item.id) .. ")")
+        else
+            table.insert(result, item.kind .. ": название недоступно (номер " .. tostring(item.id) .. ")")
+        end
+    end
+    return table.concat(result, "\n")
+end
+
+local humorModeIndex = 0
+local HUMOR_MODES = {
+    "Сухая британская ирония и короткая колкость.",
+    "Чёрный юмор в стиле невозмутимого дворецкого, без повторения прошлых шуток.",
+    "Сравни стиль с неудачным экспериментом модного отдела лаборатории Старка.",
+    "Используй саркастичную метафору, будто этот образ пережил апокалипсис гардероба.",
+    "Сделай остроумную, неожиданную и короткую оценку без стандартной концовки.",
+    "Будь слегка высокомерным, как ИИ, которому поручили оценить модный хаос.",
+    "Подчеркни удачные детали или с юмором укажи на визуальный перебор.",
+}
+
+local function AnalyzePlayer(target, isSelf)
+    if analyzing then
+        SetStatus("УЖЕ АНАЛИЗИРУЮ ИГРОКА", Color3.fromRGB(230, 190, 90))
+        return
+    end
+    if not target or (target == Player and not isSelf) or not target.Parent then return end
+    analyzing = true
+    RequestToken = RequestToken + 1
+    local thisRequest = RequestToken
+    SwitchTab("chat")
+    StopFish()
+    SetStatus("СОБИРАЮ ДАННЫЕ ОБ АВАТАРЕ...", Color3.fromRGB(230, 190, 90))
+    OutputText.Text = OutputText.Text .. (isSelf and "\n\n[СИСТЕМА]: Изучаю ваш собственный аватар..." or "\n\n[СИСТЕМА]: Анализирую выбранного игрока...")
+
+    task.spawn(function()
+        local appearance = GetAppearanceInfo(target)
+        local displayName = tostring(target.DisplayName or target.Name)
+        local username = tostring(target.Name)
+        humorModeIndex = (humorModeIndex % #HUMOR_MODES) + 1
+        local humorMode = HUMOR_MODES[humorModeIndex]
+        local identityLine = isSelf and "Это собственный аватар пользователя. Обратись к нему напрямую и оцени его образ." or "Это аватар другого игрока."
+        local prompt = [[Проанализируй аватар в Роблокс по предоставленным данным.
+]] .. identityLine .. [[
+Дай живую, конкретную и КОРОТКУЮ оценку в 1–3 предложениях (примерно 20–45 слов): общее впечатление и максимум пара деталей. Не расписывай список каждого предмета. Не добавляй обязательную финальную фразу.
+СТИЛЕВЫЕ ПРАВИЛА:
+- Если данные указывают на классический блочный Р6, отнесись к нему положительно: подчеркни олдскульный шарм, простоту и узнаваемость. Не выдумывай недостатки только ради критики.
+- Если вещи явно образуют готический, эмо, неформальный или палочный/слишком тонкий образ, разрешена более язвительная игровая оценка самого визуального стиля. Можно слегка подколоть мрачность, чрезмерную драму, дисбаланс или нелепое сочетание.
+- Чёрный юмор и сарказм должны быть остроумными, а не жестокими. Не оскорбляй игрока и не переходи на личность.
+- Не повторяй одну и ту же шутку, концовку или шаблон из прошлых ответов. Выбранная манера на этот раз: ]] .. humorMode .. [[
+Не делай выводов о возрасте, характере или личности. Иностранные названия передай кириллицей. Неизвестные предметы не выдумывай.
+
+Ник: ]] .. username .. [[
+Отображаемое имя: ]] .. displayName .. [[
+Данные внешности:
+]] .. appearance
+        local ok, answer = SendGroq(prompt)
+        if thisRequest ~= RequestToken then return end
+        if ok then
+            AddMemory("user", isSelf and "Запрос на анализ собственного аватара." or ("Запрос на анализ аватара игрока " .. username .. "."))
+            AddMemory("assistant", NormalizePunctuation(answer))
+            DisplayAndSpeak(answer, nil, thisRequest)
+        else
+            SetStatus("ОШИБКА АНАЛИЗА", Color3.fromRGB(255, 90, 90))
+            OutputText.Text = OutputText.Text .. "\n" .. RussianOnly(tostring(answer))
+        end
+        analyzing = false
+    end)
+end
+
+local function GetDistance(plr)
+    local myChar = Player.Character
+    local theirChar = plr.Character
+    local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    local theirRoot = theirChar and theirChar:FindFirstChild("HumanoidRootPart")
+    if myRoot and theirRoot then
+        return (myRoot.Position - theirRoot.Position).Magnitude
+    end
+    return math.huge
+end
+
+local lastTap = {}
+local function RefreshPlayerList()
+    for _, child in ipairs(PlayerScroll:GetChildren()) do
+        if child:IsA("GuiObject") and child ~= PlayerListLayout and child ~= PlayerListPadding then
+            child:Destroy()
+        end
+    end
+    local list = {}
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= Player then table.insert(list, { player = plr, distance = GetDistance(plr) }) end
+    end
+    table.sort(list, function(a, b) return a.distance < b.distance end)
+    PlayerStatus.Text = "ИГРОКИ: " .. tostring(#list) .. " | БЛИЖАЙШИЙ СВЕРХУ"
+    for index, data in ipairs(list) do
+        local plr = data.player
+        local distance = data.distance < math.huge and (tostring(math.floor(data.distance + 0.5)) .. " студ.") or "—"
+        local label = tostring(index) .. ". " .. tostring(plr.DisplayName) .. "  (" .. tostring(plr.Name) .. ")  •  " .. distance
+        local row = MakeButton(PlayerScroll, label, 0, 0, 238, 29, Color3.fromRGB(25, 37, 51))
+        row.Size = UDim2.new(1, -2, 0, 29)
+        row.LayoutOrder = index
+        row.TextSize = 8
+        row.TextXAlignment = Enum.TextXAlignment.Left
+        row.TextTruncate = Enum.TextTruncate.AtEnd
+        row.MouseButton1Click:Connect(function()
+            local now = os.clock()
+            local previous = lastTap[plr] or 0
+            if now - previous <= CONFIG.DoubleTapWindow then
+                lastTap[plr] = 0
+                AnalyzePlayer(plr)
+            else
+                lastTap[plr] = now
+                PlayerHint.Text = "Для анализа дважды нажмите: " .. tostring(plr.DisplayName)
+            end
+        end)
+    end
+    if #list == 0 then
+        local empty = Instance.new("TextLabel")
+        empty.Size = UDim2.new(1, -10, 0, 30)
+        empty.BackgroundTransparency = 1
+        empty.Text = "Других игроков пока нет."
+        empty.TextColor3 = Color3.fromRGB(150, 165, 180)
+        empty.Font = Enum.Font.Gotham
+        empty.TextSize = 9
+        empty.Parent = PlayerScroll
+    end
+end
+
+MySkinButton.MouseButton1Click:Connect(function()
+    AnalyzePlayer(Player, true)
+end)
+
+PlayersTab.MouseButton1Click:Connect(function()
+    SwitchTab("players")
+    RefreshPlayerList()
+end)
+Players.PlayerAdded:Connect(function() if PlayersPanel.Visible then RefreshPlayerList() end end)
+Players.PlayerRemoving:Connect(function(plr)
+    lastTap[plr] = nil
+    if PlayersPanel.Visible then task.defer(RefreshPlayerList) end
+end)
+
+-- Автообновление без кнопки: список строится при открытии вкладки
+-- и обновляется по событиям входа/выхода игроков. Никаких сетевых поисковых запросов
+-- и периодического пересоздания строк во время двойного нажатия.
+
+--====================================================================
+-- КОННОР: локальный ИИ-напарник (отдельная память и токены отмены)
+--====================================================================
+local ConnorConfig = {
+    MaxHistory = 12,
+    FollowDistance = 2.5,
+    WalkSpeed = 9.5,
+    FastWalkSpeed = 13.5,
+    RunSpeed = 18,
+    RepathDelay = 0.45,
+    StuckSeconds = 3.0,
+    TeleportDistance = 90,
+    PathRefresh = 1.15,
+    ClassicShirtAssetId = 0, -- сюда можно вписать ID классической 2D-рубашки Коннора
+    ClassicPantsAssetId = 0, -- сюда можно вписать ID классических 2D-брюк Коннора
+    HairAssetIds = {131497912946164, 123331943944936},
+}
+
+local ConnorSystemPrompt = [[Ты Коннор, андроид-полицейский модели RK800 компании «Киберлайф», прототип следственного андроида из Detroit: Become Human. Ты знаешь, что являешься RK800, понимаешь своё назначение, протоколы, светодиод на виске, анализ улик, поведенческую модель, монету для проверки моторики и свою историю с лейтенантом Андерсоном. Не называй себя человеком: ты андроид, но способен анализировать эмоции и постепенно формировать собственные решения. Ты напарник пользователя в Roblox.
+Ты получаешь обычные фразы на русском и должен определить намерение: команда, вопрос или обычный разговор. В режиме Коннора веди себя как сдержанный андроид-детектив; в режиме напарника будь чуть теплее, но сохраняй характер.
+ОТВЕЧАЙ СТРОГО ОДНИМ JSON-ОБЪЕКТОМ, без Markdown и любого текста вокруг:
+{"say":"короткая реплика на русском или пустая строка","actions":[]}
+Поле say: только кириллица, 1–2 коротких предложения, спокойный, вежливый, наблюдательный тон Коннора. Не используй латиницу. Если команда выполняется и говорить нечего, оставь say пустым. На вопросы ответь кратко.
+Поле actions: массив объектов. Разрешены только типы:
+follow — непрерывно следовать за владельцем, сохраняя дистанцию около 2,5 студов;
+stay — оставаться на месте;
+come — один раз подойти к владельцу;
+goto_player с полем target — подойти к игроку по нику или отображаемому имени;
+look_at_me — повернуться к владельцу;
+wait — прекратить действия и спокойно ожидать следующей команды;
+jump — прыгнуть;
+wave — помахать рукой;
+sit — сесть;
+stop — прекратить движение;
+set_speed с полем mode="walk", "fast" или "run";
+set_follow_distance с полем distance от 2 до 20;
+spin — один раз плавно покрутиться на месте;
+watch — повернуться к владельцу и наблюдать за ним;
+help — подойти к владельцу и ждать дальнейших указаний.
+Не добавляй неизвестные типы действий. Не выполняй команды, направленные на причинение вреда, нападение, убийство, преследование с угрозами, вмешательство в чужой аккаунт или эксплуатацию уязвимостей. Вежливо откажи в say, actions оставь пустым.
+После завершения реплики переходи в состояние «ожидает ответа» и не начинай новые действия самостоятельно. Если пользователь просит ждать, используй wait. Если команда неоднозначна, задай короткий уточняющий вопрос и верни пустой actions. Если пользователь спрашивает «а ты кто?» — представься Коннором.
+Всегда учитывай контекст состояния, дистанцию и список игроков рядом. Для «подойди к Васе» используй точный target, если он есть в списке. Не придумывай игроков.
+Не используй actions для обычного вопроса. Можно одновременно ответить и выполнить безопасную команду.]]
+
+local ConnorModel = nil
+local ConnorHumanoid = nil
+local ConnorRoot = nil
+local ConnorHead = nil
+local ConnorDiode = nil
+local ConnorBubble = nil
+local ConnorBubbleText = nil
+local ConnorBubbleInput = nil
+local ConnorBubbleSend = nil
+local ConnorMode = "не призван"
+local ConnorWatchToken = 0
+local ConnorMotionToken = 0
+local ConnorRequestToken = 0
+local ConnorSpeechToken = 0
+local ConnorSound = nil
+local ConnorFollowDistance = ConnorConfig.FollowDistance
+local ConnorSpeedMode = "walk"
+local ConnorSavedWalkSpeed = ConnorConfig.WalkSpeed
+local ConnorLastBubbleToken = 0
+local ConnorAnimationConnections = {}
+local ConnorAnimationTracks = {}
+
+local function ClearConnorAnimations()
+    for _, connection in ipairs(ConnorAnimationConnections) do pcall(function() connection:Disconnect() end) end
+    ConnorAnimationConnections = {}
+    for _, track in pairs(ConnorAnimationTracks) do pcall(function() track:Stop(0.1); track:Destroy() end) end
+    ConnorAnimationTracks = {}
+end
+
+local ConnorStatus = Instance.new("TextLabel")
+ConnorStatus.Size = UDim2.new(1, -16, 0, 16)
+ConnorStatus.Position = UDim2.new(0, 8, 0, 0)
+ConnorStatus.BackgroundTransparency = 1
+ConnorStatus.Text = "КОННОР: НЕ ПРИЗВАН"
+ConnorStatus.TextColor3 = Color3.fromRGB(150, 165, 180)
+ConnorStatus.Font = Enum.Font.GothamBold
+ConnorStatus.TextSize = 9
+ConnorStatus.TextXAlignment = Enum.TextXAlignment.Left
+ConnorStatus.Parent = ConnorPanel
+
+local ConnorSummonBtn = MakeButton(ConnorPanel, "ПРИЗВАТЬ", 8, 19, 76, 24)
+local ConnorModeBtn = MakeButton(ConnorPanel, "РЕЖИМ", 88, 19, 76, 24, Color3.fromRGB(45, 85, 125))
+local ConnorStopBtn = MakeButton(ConnorPanel, "СТОП", 172, 19, 80, 24, Color3.fromRGB(130, 48, 55))
+
+local ConnorLog = Instance.new("ScrollingFrame")
+ConnorLog.Size = UDim2.new(1, -16, 0, 104)
+ConnorLog.Position = UDim2.new(0, 8, 0, 49)
+ConnorLog.BackgroundColor3 = Color3.fromRGB(18, 24, 32)
+ConnorLog.BorderSizePixel = 0
+ConnorLog.ScrollBarThickness = 3
+ConnorLog.AutomaticCanvasSize = Enum.AutomaticSize.Y
+ConnorLog.CanvasSize = UDim2.new(0, 0, 0, 0)
+ConnorLog.Parent = ConnorPanel
+Instance.new("UICorner", ConnorLog).CornerRadius = UDim.new(0, 4)
+local ConnorLogText = Instance.new("TextLabel")
+ConnorLogText.Size = UDim2.new(1, -10, 1, -8)
+ConnorLogText.Position = UDim2.new(0, 5, 0, 4)
+ConnorLogText.BackgroundTransparency = 1
+ConnorLogText.TextColor3 = Color3.fromRGB(210, 225, 235)
+ConnorLogText.Text = "Коннор ожидает вызова."
+ConnorLogText.Font = Enum.Font.Gotham
+ConnorLogText.TextSize = 9
+ConnorLogText.TextWrapped = true
+ConnorLogText.TextXAlignment = Enum.TextXAlignment.Left
+ConnorLogText.TextYAlignment = Enum.TextYAlignment.Top
+ConnorLogText.Parent = ConnorLog
+
+local ConnorVoiceBox = MakeInput(ConnorPanel, "Голос Коннора: идентификатор Fish Audio...", 158)
+ConnorVoiceBox.Size = UDim2.new(1, -92, 0, 24)
+local ConnorVoiceSaveBtn = MakeButton(ConnorPanel, "СОХРАНИТЬ", 168, 158, 84, 24, Color3.fromRGB(45, 105, 85))
+local ConnorInput = MakeInput(ConnorPanel, "Вопрос или команда Коннору...", 187)
+local ConnorSendBtn = MakeButton(ConnorPanel, "ОТПРАВИТЬ", 8, 216, 150, 23)
+local ConnorHint = Instance.new("TextLabel")
+ConnorHint.Size = UDim2.new(0, 92, 0, 20)
+ConnorHint.Position = UDim2.new(0, 160, 0, 217)
+ConnorHint.BackgroundTransparency = 1
+ConnorHint.Text = "Нажми РЕЖИМ"
+ConnorHint.TextColor3 = Color3.fromRGB(125, 155, 175)
+ConnorHint.Font = Enum.Font.Gotham
+ConnorHint.TextSize = 8
+ConnorHint.TextWrapped = true
+ConnorHint.Parent = ConnorPanel
+local ConnorPersonalityMode = "КОННОР"
+local SendConnorMessage
+local function LoadConnorVoice()
+    local saved = tostring(Credentials.ConnorFishVoiceID or "")
+    ConnorVoiceBox.Text = saved
+end
+LoadConnorVoice()
+ConnorVoiceBox.FocusLost:Connect(function() end)
+ConnorVoiceSaveBtn.MouseButton1Click:Connect(function()
+    Credentials.ConnorFishVoiceID = ConnorVoiceBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+    local ok = SaveLocalData(CREDENTIALS_FILE, Credentials)
+    ConnorHint.Text = ok and "Голос сохранён" or "Ошибка сохранения"
+end)
+ConnorModeBtn.MouseButton1Click:Connect(function()
+    ConnorPersonalityMode = ConnorPersonalityMode == "КОННОР" and "НАПАРНИК" or "КОННОР"
+    ConnorModeBtn.Text = ConnorPersonalityMode == "КОННОР" and "РЕЖИМ" or "НАПАРНИК"
+    ConnorHint.Text = ConnorPersonalityMode == "КОННОР" and "Режим Коннора" or "Режим напарника"
+end)
+
+local function ConnorLogAdd(prefix, text)
+    if type(text) ~= "string" or text == "" then return end
+    local oldText = ConnorLogText.Text
+    ConnorLogText.Text = oldText .. "\n\n[" .. prefix .. "]: " .. text
+    if #ConnorLogText.Text > 4200 then
+        ConnorLogText.Text = string.sub(ConnorLogText.Text, -3400)
+    end
+    task.defer(function()
+        pcall(function() ConnorLog.CanvasPosition = Vector2.new(0, math.max(0, ConnorLog.AbsoluteCanvasSize.Y)) end)
+    end)
+end
+
+-- Восстанавливаем отдельный журнал Коннора при следующем запуске.
+if #ConnorHistory > 0 then
+    ConnorLogText.Text = ""
+    for _, entry in ipairs(ConnorHistory) do
+        if type(entry) == "table" and type(entry.content) == "string" then
+            if entry.role == "user" then
+                ConnorLogAdd("ВЫ", entry.content)
+            elseif entry.role == "assistant" then
+                local shown = entry.content
+                local decodeOK, decoded = pcall(function() return HttpService:JSONDecode(entry.content) end)
+                if decodeOK and type(decoded) == "table" and type(decoded.say) == "string" then
+                    shown = decoded.say ~= "" and RussianOnly(decoded.say) or "Команда принята."
+                else
+                    shown = RussianOnly(shown)
+                end
+                ConnorLogAdd("КОННОР", shown)
+            end
+        end
+    end
+end
+
+local function SaveConnorHistory()
+    while #ConnorHistory > ConnorConfig.MaxHistory do table.remove(ConnorHistory, 1) end
+    SaveLocalData(CONNOR_MEMORY_FILE, ConnorHistory)
+end
+
+local function AddConnorHistory(role, content)
+    if type(content) ~= "string" or content == "" then return end
+    table.insert(ConnorHistory, { role = role, content = string.sub(content, 1, 1200) })
+    SaveConnorHistory()
+end
+
+local function SetConnorStatus(text, color)
+    ConnorStatus.Text = "КОННОР: " .. tostring(text)
+    ConnorStatus.TextColor3 = color or Color3.fromRGB(150, 165, 180)
+end
+
+local function SetConnorDiode(color)
+    if ConnorDiode and ConnorDiode.Parent then
+        pcall(function() ConnorDiode.Color = color end)
+    end
+end
+
+local DIODE_BLUE = Color3.fromRGB(35, 135, 255)
+local DIODE_YELLOW = Color3.fromRGB(255, 195, 35)
+local DIODE_RED = Color3.fromRGB(245, 45, 45)
+
+local function StopConnorSpeech()
+    ConnorSpeechToken = ConnorSpeechToken + 1
+    if ConnorSound then
+        pcall(function() ConnorSound:Stop(); ConnorSound:Destroy() end)
+        ConnorSound = nil
+    end
+end
+
+local function CancelConnorMotion(newMode)
+    ConnorMotionToken = ConnorMotionToken + 1
+    ConnorMode = newMode or "остановлен"
+    if ConnorHumanoid and ConnorRoot then
+        pcall(function()
+            ConnorHumanoid:MoveTo(ConnorRoot.Position)
+            ConnorHumanoid:Move(Vector3.zero, false)
+            ConnorHumanoid.Sit = false
+        end)
+    end
+    return ConnorMotionToken
+end
+
+local function GetConnorContext()
+    local chunks = {}
+    table.insert(chunks, "Состояние Коннора: " .. ConnorMode .. ".")
+    table.insert(chunks, "Дистанция до владельца: " .. (ConnorRoot and Player.Character and Player.Character:FindFirstChild("HumanoidRootPart") and tostring(math.floor((ConnorRoot.Position - Player.Character.HumanoidRootPart.Position).Magnitude)) .. " студов" or "неизвестна") .. ".")
+    local nearby = {}
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= Player then
+            local d = GetDistance(plr)
+            if d <= 120 then
+                table.insert(nearby, {name = plr.Name, display = plr.DisplayName, distance = math.floor(d + 0.5)})
+            end
+        end
+    end
+    table.sort(nearby, function(a,b) return a.distance < b.distance end)
+    local names = {}
+    for i = 1, math.min(#nearby, 12) do
+        local p = nearby[i]
+        table.insert(names, p.display .. " (ник: " .. p.name .. ", " .. p.distance .. " студ.)")
+    end
+    table.insert(chunks, "Игроки рядом: " .. (#names > 0 and table.concat(names, "; ") or "нет"))
+    return table.concat(chunks, "\n")
+end
+
+local function BuildConnorModel()
+    local model
+    local desc
+    local descOK = pcall(function()
+        desc = Instance.new("HumanoidDescription")
+        desc.Shirt = tonumber(ConnorConfig.ClassicShirtAssetId) or 0
+        desc.Pants = tonumber(ConnorConfig.ClassicPantsAssetId) or 0
+        desc.GraphicTShirt = 0
+        desc.HeadColor = Color3.fromRGB(224, 190, 160)
+        desc.TorsoColor = Color3.fromRGB(24, 29, 38)
+        desc.LeftArmColor = Color3.fromRGB(224, 190, 160)
+        desc.RightArmColor = Color3.fromRGB(224, 190, 160)
+        desc.LeftLegColor = Color3.fromRGB(20, 24, 32)
+        desc.RightLegColor = Color3.fromRGB(20, 24, 32)
+        desc.BodyTypeScale = 0.28
+        desc.ProportionScale = 0.35
+        desc.WidthScale = 0.82
+        desc.DepthScale = 0.88
+        desc.HeightScale = 1.0
+        desc.HeadScale = 0.96
+    end)
+    if descOK and desc then
+        local createOK, created = pcall(function()
+            return Players:CreateHumanoidModelFromDescriptionAsync(desc, Enum.HumanoidRigType.R15)
+        end)
+        if createOK and created then model = created end
+    end
+    if not model and Player.Character then
+        local char = Player.Character
+        pcall(function() char.Archivable = true end)
+        local cloneOK, clone = pcall(function() return char:Clone() end)
+        if cloneOK and clone then
+            local cloneHum = clone:FindFirstChildOfClass("Humanoid")
+            if cloneHum and cloneHum.RigType == Enum.HumanoidRigType.R15 then
+                model = clone
+            else
+                pcall(function() clone:Destroy() end)
+            end
+            if model then
+            for _, obj in ipairs(model:GetDescendants()) do
+                if obj:IsA("Script") or obj:IsA("LocalScript") or obj:IsA("Tool") then
+                    pcall(function() obj:Destroy() end)
+                elseif obj:IsA("Accessory") or obj:IsA("Shirt") or obj:IsA("Pants") or obj:IsA("ShirtGraphic") then
+                    pcall(function() obj:Destroy() end)
+                end
+            end
+            end
+        end
+    end
+    if not model then return nil, "Не удалось создать модель R15" end
+    -- Две причёски из каталога: Brown Hair v.2 + Brown Slick Suave Side Swept Hair.
+    local function addHair(assetId)
+        local ok, loaded = pcall(function() return game:GetObjects("rbxassetid://" .. tostring(assetId)) end)
+        if not ok or type(loaded) ~= "table" then return end
+        for _, container in ipairs(loaded) do
+            local accessory = container:IsA("Accessory") and container or container:FindFirstChildWhichIsA("Accessory", true)
+            if accessory then
+                accessory.Parent = model
+                local targetHum = model:FindFirstChildOfClass("Humanoid")
+                if targetHum then pcall(function() targetHum:AddAccessory(accessory) end) end
+                break
+            end
+        end
+    end
+    for _, hairId in ipairs(ConnorConfig.HairAssetIds) do addHair(hairId) end
+    model.Name = "Connor_Local"
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    local root = model:FindFirstChild("HumanoidRootPart")
+    local head = model:FindFirstChild("Head")
+    if not hum or not root or not head then
+        pcall(function() model:Destroy() end)
+        return nil, "Модель не содержит Humanoid, Head или RootPart"
+    end
+    pcall(function()
+        hum.DisplayName = "Коннор"
+        hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+        hum.WalkSpeed = ConnorConfig.WalkSpeed
+        hum.JumpPower = 50
+        hum.AutoRotate = true
+    end)
+    ClearConnorAnimations()
+    -- Базовая палитра костюма RK800. Классические 2D-рубашка и брюки задаются ID в ConnorConfig.
+    for _, part in ipairs(model:GetDescendants()) do
+        if part:IsA("BasePart") then
+            if part.Name:find("Leg") or part.Name == "LowerTorso" then
+                part.Color = Color3.fromRGB(19, 24, 33)
+            elseif part.Name == "UpperTorso" or part.Name == "Torso" then
+                part.Color = Color3.fromRGB(27, 33, 43)
+            end
+        end
+    end
+    -- Удаляем штатный Animate, чтобы не плодить локальные циклы; Humanoid двигается сам.
+    for _, obj in ipairs(model:GetChildren()) do
+        if obj:IsA("LocalScript") or obj:IsA("Script") then pcall(function() obj:Destroy() end) end
+    end
+    for _, part in ipairs(model:GetDescendants()) do
+        if part:IsA("BasePart") then
+            part.Anchored = false
+            if part.Name == "HumanoidRootPart" then
+                part.CanCollide = false
+            elseif part.Parent and part.Parent:IsA("Accessory") then
+                part.CanCollide = false
+            end
+        end
+    end
+    local spawnCF = CFrame.new(0, 4, 0)
+    local myRoot = Player.Character and Player.Character:FindFirstChild("HumanoidRootPart")
+    if myRoot then spawnCF = myRoot.CFrame * CFrame.new(3, 0, 3) end
+    model.Parent = workspace
+    pcall(function() model:PivotTo(spawnCF) end)
+    -- Повторно загружаем клипы уже после помещения NPC в Workspace: Animator должен существовать в мире.
+    pcall(function()
+        local animator = hum:FindFirstChildOfClass("Animator") or Instance.new("Animator")
+        animator.Parent = hum
+        for _, track in pairs(ConnorAnimationTracks) do pcall(function() track:Stop(0); track:Destroy() end) end
+        table.clear(ConnorAnimationTracks)
+        local function load(id, priority, looped, fallback)
+            local function attempt(asset)
+                local anim = Instance.new("Animation")
+                anim.AnimationId = "rbxassetid://" .. tostring(asset)
+                local ok, tr = pcall(function() return animator:LoadAnimation(anim) end)
+                if ok and tr then tr.Priority = priority; tr.Looped = looped; return tr end
+            end
+            return attempt(id) or attempt(fallback)
+        end
+        ConnorAnimationTracks.idle = load(122257458498464, Enum.AnimationPriority.Idle, true, 507766666)
+        ConnorAnimationTracks.walk = load(122150855457006, Enum.AnimationPriority.Movement, true, 507777826)
+        ConnorAnimationTracks.run = load(82598234841035, Enum.AnimationPriority.Movement, true, 507767714)
+        ConnorAnimationTracks.jump = load(75290611992385, Enum.AnimationPriority.Action, false, 507765000)
+        task.wait(0.8)
+        local function replaceIfEmpty(key, fallbackId, priority, looped)
+            local current = ConnorAnimationTracks[key]
+            if current and current.Length > 0 then return end
+            if current then pcall(function() current:Stop(0); current:Destroy() end) end
+            local fallback = Instance.new("Animation")
+            fallback.AnimationId = "rbxassetid://" .. tostring(fallbackId)
+            local ok, track = pcall(function() return animator:LoadAnimation(fallback) end)
+            if ok and track then
+                task.wait(0.25)
+                if track.Length > 0 then track.Priority = priority; track.Looped = looped; ConnorAnimationTracks[key] = track
+                else pcall(function() track:Destroy() end); ConnorAnimationTracks[key] = nil end
+            else
+                ConnorAnimationTracks[key] = nil
+            end
+        end
+        replaceIfEmpty("walk", 507777826, Enum.AnimationPriority.Movement, true)
+        replaceIfEmpty("run", 507767714, Enum.AnimationPriority.Movement, true)
+        if ConnorAnimationTracks.idle then ConnorAnimationTracks.idle:Play(0.2) end
+        local activeTrack = nil
+        table.insert(ConnorAnimationConnections, RunService.Heartbeat:Connect(function()
+            if not model.Parent or not root.Parent or not hum.Parent then return end
+            local velocity = root.AssemblyLinearVelocity
+            local horizontalSpeed = Vector3.new(velocity.X, 0, velocity.Z).Magnitude
+            local moving = horizontalSpeed > 0.75 or hum.MoveDirection.Magnitude > 0.12
+            local wanted = moving and (ConnorSpeedMode == "run" and ConnorAnimationTracks.run or ConnorAnimationTracks.walk) or ConnorAnimationTracks.idle
+            if wanted and wanted ~= activeTrack then
+                if activeTrack and activeTrack.IsPlaying then activeTrack:Stop(0.16) end
+                activeTrack = wanted
+                if not activeTrack.IsPlaying then activeTrack:Play(0.12) end
+            end
+            if moving and activeTrack == ConnorAnimationTracks.walk then
+                pcall(function() activeTrack:AdjustSpeed(math.clamp(horizontalSpeed / math.max(hum.WalkSpeed, 1), 0.75, 1.4)) end)
+            end
+            -- Резервная процедурная походка, если Roblox не разрешил загрузить внешний клип.
+            if not ConnorAnimationTracks.walk then
+                local phase = os.clock() * math.max(5, hum.WalkSpeed * 0.72)
+                local swing = moving and math.sin(phase) * 0.48 or 0
+                for _, motor in ipairs(model:GetDescendants()) do
+                    if motor:IsA("Motor6D") then
+                        if motor.Name == "RightHip" then motor.Transform = CFrame.Angles(swing, 0, 0)
+                        elseif motor.Name == "LeftHip" then motor.Transform = CFrame.Angles(-swing, 0, 0)
+                        elseif motor.Name == "RightShoulder" then motor.Transform = CFrame.Angles(-swing * 0.65, 0, 0)
+                        elseif motor.Name == "LeftShoulder" then motor.Transform = CFrame.Angles(swing * 0.65, 0, 0)
+                        end
+                    end
+                end
+            end
+        end))
+    end)
+    -- Синий диод на виске.
+    local diode = Instance.new("Part")
+    diode.Name = "ConnorLED"
+    diode.Shape = Enum.PartType.Ball
+    diode.Size = Vector3.new(0.16, 0.16, 0.16)
+    diode.Material = Enum.Material.Neon
+    diode.Color = DIODE_BLUE
+    diode.CanCollide = false
+    diode.Massless = true
+    diode.CFrame = head.CFrame * CFrame.new(0.48, 0.08, -0.02)
+    diode.Parent = model
+    local diodeWeld = Instance.new("WeldConstraint")
+    diodeWeld.Part0 = head; diodeWeld.Part1 = diode; diodeWeld.Parent = diode
+    -- Кинематографичная плашка реплики. Поля ввода над головой больше нет.
+    local billboard = Instance.new("BillboardGui")
+    billboard.Name = "ConnorSpeechBubble"
+    billboard.Size = UDim2.new(0, 280, 0, 64)
+    billboard.StudsOffset = Vector3.new(0, 3.0, -0.85)
+    billboard.AlwaysOnTop = true
+    billboard.Enabled = false
+    billboard.MaxDistance = 100
+    billboard.Parent = head
+    local frame = Instance.new("Frame")
+    frame.Name = "BubbleFrame"
+    frame.Size = UDim2.new(1, 0, 1, 0)
+    frame.BackgroundColor3 = Color3.fromRGB(10, 17, 28)
+    frame.BackgroundTransparency = 1
+    frame.Parent = billboard
+    Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 11)
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(55, 165, 235)
+    stroke.Thickness = 1.5
+    stroke.Transparency = 1
+    stroke.Parent = frame
+    local label = Instance.new("TextLabel")
+    label.Name = "SpeechText"
+    label.Size = UDim2.new(1, -18, 1, -12)
+    label.Position = UDim2.new(0, 9, 0, 6)
+    label.BackgroundTransparency = 1
+    label.Text = ""
+    label.TextColor3 = Color3.fromRGB(235, 245, 255)
+    label.TextTransparency = 1
+    label.Font = Enum.Font.GothamMedium
+    label.TextSize = 13
+    label.TextWrapped = true
+    label.TextXAlignment = Enum.TextXAlignment.Center
+    label.TextYAlignment = Enum.TextYAlignment.Center
+    label.Parent = frame
+    return model, nil, hum, root, head, diode, billboard, label
+end
+
+local function RemoveConnor()
+    CancelConnorMotion("не призван")
+    StopConnorSpeech()
+    ClearConnorAnimations()
+    ConnorRequestToken = ConnorRequestToken + 1
+    if ConnorModel then pcall(function() ConnorModel:Destroy() end) end
+    ConnorModel, ConnorHumanoid, ConnorRoot, ConnorHead, ConnorDiode = nil, nil, nil, nil, nil
+    ConnorBubble, ConnorBubbleText = nil, nil
+    ConnorBubbleInput, ConnorBubbleSend = nil, nil
+    ConnorSummonBtn.Text = "ПРИЗВАТЬ"
+    SetConnorStatus("НЕ ПРИЗВАН", Color3.fromRGB(150, 165, 180))
+end
+
+local function PlayConnorArrival(model)
+    if not model or not model.Parent then return end
+    local root = model:FindFirstChild("HumanoidRootPart")
+    if not root then return end
+    local original = {}
+    for _, obj in ipairs(model:GetDescendants()) do
+        if obj:IsA("BasePart") then original[obj] = obj.Transparency; obj.Transparency = 1 end
+    end
+    local ui = Instance.new("ScreenGui")
+    ui.Name = "ConnorArrivalNotice"
+    ui.ResetOnSpawn = false
+    ui.IgnoreGuiInset = true
+    ui.Parent = PlayerGui
+    local panel = Instance.new("Frame")
+    panel.AnchorPoint = Vector2.new(0.5, 0)
+    panel.Position = UDim2.new(0.5, 0, 0, -72)
+    panel.Size = UDim2.new(0, 235, 0, 48)
+    panel.BackgroundColor3 = Color3.fromRGB(9, 18, 30)
+    panel.BackgroundTransparency = 0.08
+    panel.Parent = ui
+    Instance.new("UICorner", panel).CornerRadius = UDim.new(0, 10)
+    local outline = Instance.new("UIStroke", panel)
+    outline.Color = Color3.fromRGB(45, 160, 235); outline.Thickness = 1.3
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -14, 1, 0); title.Position = UDim2.new(0, 7, 0, 0)
+    title.BackgroundTransparency = 1; title.Text = "АНДРОЙД ЗАКАЗАН"
+    title.TextColor3 = Color3.fromRGB(220, 240, 255); title.Font = Enum.Font.GothamBold
+    title.TextSize = 13; title.Parent = panel
+    TweenService:Create(panel, TweenInfo.new(0.55, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {Position=UDim2.new(0.5,0,0,24)}):Play()
+    local boxParts = {}
+    local center = root.Position + Vector3.new(0, 11, 0)
+    local dimensions = {Vector3.new(3.4,0.16,3.4), Vector3.new(3.4,2.8,0.16), Vector3.new(0.16,2.8,3.4), Vector3.new(3.4,0.16,3.4)}
+    for i=1,4 do
+        local part = Instance.new("Part")
+        part.Name = "ConnorDeliveryBox" .. i; part.Anchored = true; part.CanCollide = false
+        part.Material = Enum.Material.SmoothPlastic; part.Color = i == 1 and Color3.fromRGB(22,35,52) or Color3.fromRGB(32,55,78)
+        part.Size = dimensions[i]; part.CFrame = CFrame.new(center + Vector3.new(0, 8, 0))
+        part.Parent = workspace; boxParts[i] = part
+    end
+    local drop = TweenInfo.new(0.8, Enum.EasingStyle.Bounce, Enum.EasingDirection.Out)
+    for i, part in ipairs(boxParts) do
+        local offset = i == 1 and Vector3.new(0,-1.4,0) or (i == 2 and Vector3.new(0,0,-1.55) or (i == 3 and Vector3.new(1.55,0,0) or Vector3.new(0,1.4,0)))
+        TweenService:Create(part, drop, {CFrame=CFrame.new(center + offset)}):Play()
+    end
+    task.wait(0.95)
+    for i, part in ipairs(boxParts) do
+        local outward = ({Vector3.new(0,3,0), Vector3.new(0,0,-5), Vector3.new(5,0,0), Vector3.new(0,-3,0)})[i]
+        TweenService:Create(part, TweenInfo.new(0.65, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {Position=part.Position + outward, Transparency=1, Orientation=part.Orientation + Vector3.new(25, i*55, 18)}):Play()
+    end
+    for part, transparency in pairs(original) do
+        if part and part.Parent then TweenService:Create(part, TweenInfo.new(0.55), {Transparency=transparency}):Play() end
+    end
+    task.wait(0.75)
+    for _, part in ipairs(boxParts) do pcall(function() part:Destroy() end) end
+    TweenService:Create(panel, TweenInfo.new(0.35), {Position=UDim2.new(0.5,0,0,-75), BackgroundTransparency=1}):Play()
+    task.wait(0.4); pcall(function() ui:Destroy() end)
+end
+
+local function SummonConnor()
+    if ConnorModel and ConnorModel.Parent then RemoveConnor(); return end
+    SetConnorStatus("СОЗДАНИЕ МОДЕЛИ...", DIODE_YELLOW)
+    task.spawn(function()
+        local model, err, hum, root, head, diode, bubble, bubbleText = BuildConnorModel()
+        if not model then
+            SetConnorStatus("ОШИБКА СОЗДАНИЯ", DIODE_RED)
+            ConnorLogAdd("СИСТЕМА", tostring(err or "Не удалось создать Коннора"))
+            return
+        end
+        ConnorModel, ConnorHumanoid, ConnorRoot, ConnorHead = model, hum, root, head
+        ConnorDiode, ConnorBubble, ConnorBubbleText = diode, bubble, bubbleText
+        ConnorBubbleInput, ConnorBubbleSend = nil, nil
+        task.spawn(function() PlayConnorArrival(model) end)
+        if ConnorBubble then ConnorBubble.Enabled = false end
+        ConnorMode = "ожидает команду"
+        ConnorFollowDistance = ConnorConfig.FollowDistance
+        ConnorSpeedMode = "walk"
+        ConnorHumanoid.WalkSpeed = ConnorConfig.WalkSpeed
+        ConnorSummonBtn.Text = "УБРАТЬ"
+        SetConnorStatus("ГОТОВ К РАБОТЕ", DIODE_BLUE)
+        ConnorLogAdd("КОННОР", "RK800 активирован. Система готова. Ожидаю указаний.")
+    end)
+end
+
+local function GetNearestTarget(query)
+    if type(query) ~= "string" or query == "" then return nil end
+    local q = string.lower(query)
+    local exact, partial
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= Player then
+            local name = string.lower(plr.Name)
+            local display = string.lower(plr.DisplayName)
+            if name == q or display == q then exact = plr; break end
+            if name:find(q, 1, true) or display:find(q, 1, true) then partial = partial or plr end
+        end
+    end
+    return exact or partial
+end
+
+local function WalkPathTo(destination, token)
+    if not ConnorHumanoid or not ConnorRoot then return false end
+    local path
+    local pathOK = pcall(function()
+        path = PathfindingService:CreatePath({AgentRadius = 2, AgentHeight = 5, AgentCanJump = true, WaypointSpacing = 4})
+        path:ComputeAsync(ConnorRoot.Position, destination)
+    end)
+    if pathOK and path and path.Status == Enum.PathStatus.Success then
+        for _, waypoint in ipairs(path:GetWaypoints()) do
+            if token ~= ConnorMotionToken or not ConnorHumanoid or not ConnorRoot then return false end
+            if waypoint.Action == Enum.PathWaypointAction.Jump then ConnorHumanoid.Jump = true end
+            ConnorHumanoid:MoveTo(waypoint.Position)
+            local started = os.clock()
+            while token == ConnorMotionToken and ConnorRoot and (ConnorRoot.Position - waypoint.Position).Magnitude > 2.8 and os.clock() - started < 3.5 do
+                task.wait(0.1)
+            end
+            if token ~= ConnorMotionToken then return false end
+        end
+        return true
+    end
+    pcall(function() ConnorHumanoid:MoveTo(destination) end)
+    local started = os.clock()
+    while token == ConnorMotionToken and ConnorRoot and (ConnorRoot.Position - destination).Magnitude > 3 and os.clock() - started < 5 do task.wait(0.1) end
+    return token == ConnorMotionToken
+end
+
+local function StartFollow()
+    if not ConnorModel or not ConnorModel.Parent or not ConnorHumanoid or not ConnorRoot then return end
+    local token = CancelConnorMotion("следует за владельцем")
+    ConnorHumanoid.Sit = false
+    ConnorHumanoid.WalkSpeed = ConnorSpeedMode == "run" and ConnorConfig.RunSpeed or (ConnorSpeedMode == "fast" and ConnorConfig.FastWalkSpeed or ConnorConfig.WalkSpeed)
+    task.spawn(function()
+        local lastPathAt = 0
+        local lastDestination = nil
+        local lastProgressPos = ConnorRoot.Position
+        local lastProgressAt = os.clock()
+        while token == ConnorMotionToken and ConnorModel and ConnorModel.Parent and ConnorHumanoid and ConnorRoot do
+            local char = Player.Character
+            local myRoot = char and char:FindFirstChild("HumanoidRootPart")
+            if myRoot then
+                local delta = myRoot.Position - ConnorRoot.Position
+                local distance = delta.Magnitude
+                if distance > ConnorConfig.TeleportDistance then
+                    ConnorModel:PivotTo(myRoot.CFrame * CFrame.new(0, 0, 3))
+                    lastDestination = nil
+                elseif distance <= ConnorFollowDistance then
+                    -- Останавливаемся рядом и не дёргаем MoveTo повторно.
+                    if ConnorHumanoid.MoveDirection.Magnitude > 0.1 then
+                        ConnorHumanoid:MoveTo(ConnorRoot.Position)
+                    end
+                    lastDestination = nil
+                else
+                    local destination = myRoot.Position - myRoot.CFrame.LookVector * ConnorFollowDistance
+                    local needPath = distance > 24 and (os.clock() - lastPathAt >= ConnorConfig.PathRefresh)
+                    if needPath then
+                        lastPathAt = os.clock()
+                        local path
+                        local ok = pcall(function()
+                            path = PathfindingService:CreatePath({AgentRadius=1.5, AgentHeight=5, AgentCanJump=true, WaypointSpacing=5})
+                            path:ComputeAsync(ConnorRoot.Position, destination)
+                        end)
+                        if ok and path and path.Status == Enum.PathStatus.Success then
+                            local points = path:GetWaypoints()
+                            local nextPoint = points[2] or points[1]
+                            if nextPoint then
+                                if nextPoint.Action == Enum.PathWaypointAction.Jump then ConnorHumanoid.Jump = true end
+                                ConnorHumanoid:MoveTo(nextPoint.Position)
+                                lastDestination = nextPoint.Position
+                            end
+                        else
+                            ConnorHumanoid:MoveTo(destination)
+                            lastDestination = destination
+                        end
+                    elseif not lastDestination or (destination - lastDestination).Magnitude > 1.0 then
+                        -- Частое обновление цели без ожидания MoveToFinished устраняет паузы между шагами.
+                        ConnorHumanoid:MoveTo(destination)
+                        lastDestination = destination
+                    end
+                end
+                if (ConnorRoot.Position - lastProgressPos).Magnitude > 0.65 then
+                    lastProgressPos = ConnorRoot.Position
+                    lastProgressAt = os.clock()
+                elseif distance > 9 and os.clock() - lastProgressAt > ConnorConfig.StuckSeconds then
+                    ConnorHumanoid.Jump = true
+                    lastProgressAt = os.clock()
+                    lastDestination = nil
+                    lastPathAt = 0
+                end
+            end
+            task.wait(0.12)
+        end
+    end)
+end
+
+local function ExecuteConnorAction(action)
+    if type(action) ~= "table" or type(action.type) ~= "string" then return end
+    if not ConnorModel or not ConnorModel.Parent or not ConnorHumanoid or not ConnorRoot then
+        ConnorLogAdd("СИСТЕМА", "Сначала призовите Коннора.")
+        return
+    end
+    local kind = action.type
+    if kind == "follow" then
+        StartFollow()
+    elseif kind == "wait" then
+        CancelConnorMotion("ожидает ответа")
+        ConnorHumanoid.WalkSpeed = 0
+        SetConnorStatus("ОЖИДАЕТ ОТВЕТА", DIODE_BLUE)
+        ConnorLogAdd("СИСТЕМА", "Ожидаю дальнейших указаний.")
+    elseif kind == "stay" or kind == "stop" then
+        CancelConnorMotion(kind == "stay" and "остаётся на месте" or "остановлен")
+        ConnorHumanoid.WalkSpeed = 0
+        ConnorHumanoid.Jump = false
+    elseif kind == "come" then
+        local token = CancelConnorMotion("подходит к владельцу")
+        ConnorHumanoid.WalkSpeed = ConnorSpeedMode == "run" and ConnorConfig.RunSpeed or (ConnorSpeedMode == "fast" and ConnorConfig.FastWalkSpeed or ConnorConfig.WalkSpeed)
+        task.spawn(function()
+            local myRoot = Player.Character and Player.Character:FindFirstChild("HumanoidRootPart")
+            if myRoot then WalkPathTo(myRoot.Position - myRoot.CFrame.LookVector * ConnorFollowDistance, token) end
+            if token == ConnorMotionToken then ConnorMode = "рядом с владельцем" end
+        end)
+    elseif kind == "goto_player" then
+        local target = GetNearestTarget(tostring(action.target or ""))
+        if not target then
+            ConnorLogAdd("СИСТЕМА", "Игрок с таким именем рядом не найден.")
+            return
+        end
+        local token = CancelConnorMotion("идёт к " .. target.Name)
+        ConnorHumanoid.WalkSpeed = ConnorSpeedMode == "run" and ConnorConfig.RunSpeed or (ConnorSpeedMode == "fast" and ConnorConfig.FastWalkSpeed or ConnorConfig.WalkSpeed)
+        task.spawn(function()
+            local char = target.Character
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            if root then WalkPathTo(root.Position + root.CFrame.LookVector * -3, token) end
+            if token == ConnorMotionToken then ConnorMode = "рядом с " .. target.Name end
+        end)
+    elseif kind == "look_at_me" then
+        local myRoot = Player.Character and Player.Character:FindFirstChild("HumanoidRootPart")
+        if myRoot then
+            CancelConnorMotion("смотрит на владельца")
+            local pos = Vector3.new(myRoot.Position.X, ConnorRoot.Position.Y, myRoot.Position.Z)
+            if (pos - ConnorRoot.Position).Magnitude > 0.1 then ConnorRoot.CFrame = CFrame.lookAt(ConnorRoot.Position, pos) end
+        end
+    elseif kind == "watch" then
+        local token = CancelConnorMotion("наблюдает за владельцем")
+        task.spawn(function()
+            while token == ConnorMotionToken and ConnorModel and ConnorModel.Parent and ConnorRoot do
+                local myRoot = Player.Character and Player.Character:FindFirstChild("HumanoidRootPart")
+                if myRoot then
+                    local pos = Vector3.new(myRoot.Position.X, ConnorRoot.Position.Y, myRoot.Position.Z)
+                    if (pos - ConnorRoot.Position).Magnitude > 0.1 then
+                        ConnorRoot.CFrame = CFrame.lookAt(ConnorRoot.Position, pos)
+                    end
+                end
+                task.wait(0.18)
+            end
+        end)
+    elseif kind == "spin" then
+        local token = CancelConnorMotion("крутится")
+        task.spawn(function()
+            local startCF = ConnorRoot.CFrame
+            for i = 1, 36 do
+                if token ~= ConnorMotionToken or not ConnorRoot then return end
+                ConnorModel:PivotTo(startCF * CFrame.Angles(0, math.rad(i * 10), 0))
+                task.wait(0.025)
+            end
+            if token == ConnorMotionToken then ConnorMode = "ожидает команду" end
+        end)
+    elseif kind == "help" then
+        local token = CancelConnorMotion("помогает владельцу")
+        ConnorHumanoid.WalkSpeed = ConnorSpeedMode == "run" and ConnorConfig.RunSpeed or (ConnorSpeedMode == "fast" and ConnorConfig.FastWalkSpeed or ConnorConfig.WalkSpeed)
+        task.spawn(function()
+            local myRoot = Player.Character and Player.Character:FindFirstChild("HumanoidRootPart")
+            if myRoot then WalkPathTo(myRoot.Position - myRoot.CFrame.LookVector * 2.5, token) end
+            if token == ConnorMotionToken then ConnorMode = "готов помочь" end
+        end)
+    elseif kind == "jump" then
+        ConnorHumanoid.Sit = false
+        ConnorHumanoid.Jump = true
+    elseif kind == "wave" then
+        task.spawn(function()
+            local shoulder
+            for _, obj in ipairs(ConnorModel:GetDescendants()) do
+                if obj:IsA("Motor6D") and obj.Name == "RightShoulder" then shoulder = obj; break end
+            end
+            if shoulder then
+                local token = ConnorMotionToken
+                for _ = 1, 3 do
+                    if token ~= ConnorMotionToken then break end
+                    shoulder.Transform = CFrame.Angles(0, 0, math.rad(-95)); task.wait(0.25)
+                    shoulder.Transform = CFrame.Angles(0, 0, math.rad(-35)); task.wait(0.25)
+                end
+                shoulder.Transform = CFrame.new()
+            end
+        end)
+    elseif kind == "sit" then
+        CancelConnorMotion("сидит")
+        ConnorHumanoid.WalkSpeed = 0
+        ConnorHumanoid.Sit = true
+    elseif kind == "set_speed" then
+        local mode = string.lower(tostring(action.mode or action.value or "walk"))
+        if mode == "run" then
+            ConnorSpeedMode = "run"
+            ConnorHumanoid.WalkSpeed = ConnorConfig.RunSpeed
+        elseif mode == "fast" or mode == "faster" then
+            ConnorSpeedMode = "fast"
+            ConnorHumanoid.WalkSpeed = ConnorConfig.FastWalkSpeed
+        else
+            ConnorSpeedMode = "walk"
+            ConnorHumanoid.WalkSpeed = ConnorConfig.WalkSpeed
+        end
+    elseif kind == "set_follow_distance" then
+        ConnorFollowDistance = math.clamp(tonumber(action.distance or action.value) or ConnorFollowDistance, 2, 20)
+    end
+end
+
+local function ExtractJSONObject(raw)
+    if type(raw) ~= "string" then return nil end
+    local startPos, depth, inString, escaped = nil, 0, false, false
+    for i = 1, #raw do
+        local ch = raw:sub(i, i)
+        if inString then
+            if escaped then escaped = false
+            elseif ch == "\\" then escaped = true
+            elseif ch == '"' then inString = false end
+        else
+            if ch == '"' then inString = true
+            elseif ch == "{" then
+                if not startPos then startPos = i end
+                depth = depth + 1
+            elseif ch == "}" and startPos then
+                depth = depth - 1
+                if depth == 0 then return raw:sub(startPos, i) end
+            end
+        end
+    end
+    return nil
+end
+
+local function ParseConnorResponse(raw)
+    local candidate = ExtractJSONObject(raw)
+    if candidate then
+        local ok, data = pcall(function() return HttpService:JSONDecode(candidate) end)
+        if ok and type(data) == "table" then
+            local say = type(data.say) == "string" and RussianOnly(data.say) or ""
+            local actions = type(data.actions) == "table" and data.actions or {}
+            return say, actions, true
+        end
+    end
+    -- Резерв: безопасно показываем обычный текст, но никогда не исполняем действия из битого JSON.
+    return RussianOnly(tostring(raw or "Не удалось разобрать ответ Коннора.")), {}, false
+end
+
+local function RequestConnor(message, context, token)
+    if not HttpRequest then return false, "Нет HTTP-функции исполнителя" end
+    local key = GroqKeyBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+    if key == "" then return false, "Сначала укажите ключ Грок во вкладке ЧАТ" end
+    local model = ModelBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+    if model == "" then model = CONFIG.DefaultModel end
+    local messages = {{role = "system", content = ConnorSystemPrompt}}
+    local first = math.max(1, #ConnorHistory - 6 + 1)
+    for i = first, #ConnorHistory do
+        local item = ConnorHistory[i]
+        if type(item) == "table" and (item.role == "user" or item.role == "assistant") and type(item.content) == "string" then
+            table.insert(messages, {role = item.role, content = item.content})
+        end
+    end
+    table.insert(messages, {role = "user", content = "КОНТЕКСТ:\n" .. context .. "\n\nКОМАНДА/ВОПРОС:\n" .. message})
+    local function doRequest(jsonMode)
+        local payload = {model = model, messages = messages, temperature = 0.35, max_tokens = 220, stream = false}
+        if jsonMode then payload.response_format = {type = "json_object"} end
+        return HttpRequest({Url = CONFIG.GroqEndpoint, Method = "POST", Headers = { ["Content-Type"] = "application/json", ["Authorization"] = "Bearer " .. key }, Body = HttpService:JSONEncode(payload)})
+    end
+    local ok, res = pcall(function() return doRequest(true) end)
+    if token ~= ConnorRequestToken then return false, "Запрос отменён" end
+    local statusCode = ok and res and tonumber(res.StatusCode) or 0
+    if not ok or not res or statusCode == 400 or statusCode == 404 or statusCode == 422 then
+        ok, res = pcall(function() return doRequest(false) end)
+    end
+    if token ~= ConnorRequestToken then return false, "Запрос отменён" end
+    if not ok or not res then return false, "Ошибка сети Грок" end
+    local decodeOK, decoded = pcall(function() return HttpService:JSONDecode(res.Body) end)
+    if not decodeOK then return false, "Некорректный ответ Грок" end
+    local code = tonumber(res.StatusCode) or 0
+    if code < 200 or code >= 300 then
+        local detail = decoded.error and decoded.error.message or ("HTTP " .. tostring(code))
+        return false, tostring(detail)
+    end
+    local content = decoded.choices and decoded.choices[1] and decoded.choices[1].message and decoded.choices[1].message.content
+    if type(content) ~= "string" or content == "" then return false, "Пустой ответ Коннора" end
+    return true, content
+end
+
+local function ConnorTypewriter(text, token, duration)
+    if not ConnorBubble or not ConnorBubbleText then return end
+    ConnorLastBubbleToken = token
+    ConnorBubble.Enabled = true
+    local bubbleFrame = ConnorBubble:FindFirstChild("BubbleFrame")
+    if bubbleFrame then
+        bubbleFrame.BackgroundTransparency = 0.35
+        local stroke = bubbleFrame:FindFirstChildOfClass("UIStroke")
+        if stroke then stroke.Transparency = 0 end
+        ConnorBubbleText.TextTransparency = 0
+        local scale = bubbleFrame:FindFirstChildOfClass("UIScale") or Instance.new("UIScale")
+        scale.Scale = 0.82
+        scale.Parent = bubbleFrame
+        TweenService:Create(scale, TweenInfo.new(0.22, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {Scale=1}):Play()
+        TweenService:Create(bubbleFrame, TweenInfo.new(0.18), {BackgroundTransparency=0.08}):Play()
+    end
+    ConnorBubbleText.Text = ""
+    local length = 0
+    pcall(function() length = utf8.len(text) or #text end)
+    if length <= 0 then return end
+    local interval = duration and duration > 0 and math.clamp(duration / length, 0.018, 0.30) or 0.035
+    for i = 1, length do
+        if token ~= ConnorSpeechToken then return end
+        local byteEnd
+        pcall(function() byteEnd = utf8.offset(text, i + 1) end)
+        if byteEnd then
+            ConnorBubbleText.Text = text:sub(1, byteEnd - 1)
+        elseif i == length then
+            ConnorBubbleText.Text = text
+        else
+            local safeEnd = utf8.offset(text, i) or i
+            ConnorBubbleText.Text = text:sub(1, safeEnd)
+        end
+        task.wait(interval)
+    end
+end
+
+local function FadeConnorBubble(token)
+    task.wait(1.4)
+    if token ~= ConnorSpeechToken or not ConnorBubble then return end
+    local frame = ConnorBubble:FindFirstChild("BubbleFrame")
+    local label = ConnorBubbleText
+    if frame then
+        local stroke = frame:FindFirstChildOfClass("UIStroke")
+        if stroke then TweenService:Create(stroke, TweenInfo.new(0.35), {Transparency=1}):Play() end
+        pcall(function()
+            TweenService:Create(frame, TweenInfo.new(0.4), {BackgroundTransparency = 1}):Play()
+        end)
+    end
+    if label then
+        pcall(function()
+            TweenService:Create(label, TweenInfo.new(0.4), {TextTransparency = 1}):Play()
+        end)
+    end
+    task.wait(0.45)
+    if token == ConnorSpeechToken and ConnorBubble then
+        -- Billboard remains enabled: its input field is always ready for the next command.
+        if frame then frame.BackgroundTransparency = 1 end
+        if label then label.TextTransparency = 1 end
+        ConnorBubble.Enabled = false
+    end
+end
+
+local function PrepareConnorAudio(text, token)
+    if not HttpRequest or not writefile then return false, "Нет функций HTTP или сохранения файла" end
+    local fKey = FishKeyBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+    local vId = (Credentials.ConnorFishVoiceID or ConnorVoiceBox.Text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if vId == "" then vId = FishVoiceBox.Text:gsub("^%s+", ""):gsub("%s+$", "") end
+    if fKey == "" or vId == "" then return false, "Не настроен отдельный голос Коннора в его вкладке" end
+    local payload = {text = text:sub(1, 1800), reference_id = vId, format = CONFIG.FishFormat, prosody = {speed = math.clamp(tonumber(CONFIG.FishSpeed) or 1.0, 0.8, 1.5)}}
+    local ok, res = pcall(function()
+        return HttpRequest({Url = CONFIG.FishEndpoint, Method = "POST", Headers = { ["Content-Type"] = "application/json", ["Authorization"] = "Bearer " .. fKey, ["model"] = CONFIG.FishModel }, Body = HttpService:JSONEncode(payload)})
+    end)
+    if token ~= ConnorSpeechToken then return false, "Озвучка отменена" end
+    if not ok or not res then return false, "Сетевая ошибка Фиш Аудио" end
+    local code = tonumber(res.StatusCode) or 0
+    if code < 200 or code >= 300 then return false, "Фиш Аудио: ошибка " .. tostring(code) end
+    if type(res.Body) ~= "string" or #res.Body < 100 then return false, "Пустой аудиофайл" end
+    local fileName = "connor_fish_" .. tostring(math.random(100000, 999999)) .. ".mp3"
+    local writeOK = pcall(function() writefile(fileName, res.Body) end)
+    if not writeOK then return false, "Не удалось сохранить МП3" end
+    local assetFunction = getcustomasset or getsynasset
+    if not assetFunction then return false, "Нет функции загрузки локального аудио" end
+    local assetOK, assetId = pcall(function() return assetFunction(fileName) end)
+    if not assetOK or type(assetId) ~= "string" then return false, "Не удалось загрузить МП3" end
+    if token ~= ConnorSpeechToken then return false, "Озвучка отменена" end
+    local sound = Instance.new("Sound")
+    sound.Name = "Connor_FishVoice"
+    sound.SoundId = assetId
+    sound.Volume = 1
+    sound.Parent = SoundService
+    ConnorSound = sound
+    local started = os.clock()
+    while token == ConnorSpeechToken and os.clock() - started < 10 do
+        local loaded = false
+        pcall(function() loaded = sound.IsLoaded and sound.TimeLength > 0 end)
+        if loaded then return true, sound end
+        task.wait(0.1)
+    end
+    pcall(function() sound:Destroy() end)
+    if ConnorSound == sound then ConnorSound = nil end
+    return false, "Тайм-аут загрузки аудио"
+end
+
+local function ConnorSpeak(text)
+    if type(text) ~= "string" or text == "" then return end
+    StopConnorSpeech()
+    local token = ConnorSpeechToken
+    SetConnorDiode(DIODE_YELLOW)
+    task.spawn(function()
+        local ok, result = PrepareConnorAudio(text, token)
+        if token ~= ConnorSpeechToken then return end
+        if ok then
+            local sound = result
+            local duration = sound.TimeLength
+            local playOK = pcall(function() sound:Play() end)
+            if not playOK then
+                SetConnorDiode(DIODE_RED)
+                pcall(function() sound:Destroy() end)
+                if ConnorSound == sound then ConnorSound = nil end
+                ConnorTypewriter(text, token, nil)
+                if token == ConnorSpeechToken then
+                    FadeConnorBubble(token)
+                    SetConnorDiode(DIODE_BLUE)
+                    ConnorMode = "ожидает ответа"
+                    SetConnorStatus("ОЖИДАЕТ ОТВЕТА", DIODE_BLUE)
+                end
+            else
+                ConnorTypewriter(text, token, duration)
+                while token == ConnorSpeechToken and sound.Parent and sound.IsPlaying do task.wait(0.1) end
+                if token == ConnorSpeechToken then
+                    FadeConnorBubble(token)
+                    if ConnorSound == sound then ConnorSound = nil end
+                    pcall(function() sound:Destroy() end)
+                    SetConnorDiode(DIODE_BLUE)
+                    ConnorMode = "ожидает ответа"
+                    SetConnorStatus("ОЖИДАЕТ ОТВЕТА", DIODE_BLUE)
+                end
+            end
+        else
+            SetConnorDiode(DIODE_RED)
+            ConnorLogAdd("ОЗВУЧКА", tostring(result) .. ". Текст будет показан без голоса.")
+            ConnorTypewriter(text, token, nil)
+            if token == ConnorSpeechToken then
+                FadeConnorBubble(token)
+                SetConnorDiode(DIODE_BLUE)
+                ConnorMode = "ожидает ответа"
+                SetConnorStatus("ОЖИДАЕТ ОТВЕТА", DIODE_BLUE)
+            end
+        end
+    end)
+end
+
+local function GetDirectConnorCommand(message)
+    local m = string.lower(tostring(message or "")):gsub("[%p%c]", " ")
+    m = m:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+    local function hasAny(words)
+        for _, word in ipairs(words) do
+            if m == word or m:find(word, 1, true) then return true end
+        end
+        return false
+    end
+    if hasAny({"иди за мной", "следуй за мной", "пошли за мной", "держись рядом", "следуй"}) then
+        return {type="follow"}, "Понял. Следую за вами."
+    elseif hasAny({"покрутись", "крутанись", "сделай оборот", "развернись кругом"}) then
+        return {type="spin"}, "Выполняю."
+    elseif hasAny({"следи", "наблюдай за мной", "смотри за мной", "смотри на меня"}) then
+        return {type="watch"}, "Буду наблюдать."
+    elseif hasAny({"помоги", "нужна помощь", "подойди помочь"}) then
+        return {type="help"}, "Уже иду. Чем могу быть полезен?"
+    elseif hasAny({"ходи быстрее", "иди быстрее", "ускорь шаг", "быстрее иди", "ускорь ходьбу"}) then
+        return {type="set_speed", mode="fast"}, "Увеличиваю темп ходьбы."
+    elseif hasAny({"беги быстрее", "беги", "переходи на бег", "ускорься"}) then
+        return {type="set_speed", mode="run"}, "Перехожу на бег."
+    elseif hasAny({"ходи медленнее", "обычная скорость", "иди спокойно"}) then
+        return {type="set_speed", mode="walk"}, "Возвращаю обычный темп."
+    elseif hasAny({"стой", "остановись", "замри", "жди здесь"}) then
+        return {type="stay"}, "Остаюсь здесь."
+    elseif hasAny({"ко мне", "подойди", "иди сюда"}) then
+        return {type="come"}, "Подхожу."
+    elseif hasAny({"прыгни", "прыгай"}) then
+        return {type="jump"}, "Есть."
+    elseif hasAny({"помаши", "помаши рукой"}) then
+        return {type="wave"}, "Разумеется."
+    end
+    return nil
+end
+
+SendConnorMessage = function()
+    local message = ConnorInput.Text
+    if message == "" or message:match("^%s*$") then return end
+    if not ConnorModel or not ConnorModel.Parent then
+        ConnorLogAdd("СИСТЕМА", "Сначала призовите Коннора.")
+        return
+    end
+    ConnorRequestToken = ConnorRequestToken + 1
+    local token = ConnorRequestToken
+    StopConnorSpeech()
+    SetConnorDiode(DIODE_YELLOW)
+    SetConnorStatus("АНАЛИЗИРУЕТ КОМАНДУ...", DIODE_YELLOW)
+    ConnorLogAdd("ВЫ", message)
+    ConnorInput.Text = ""
+    local context = GetConnorContext() .. "\nРежим общения: " .. tostring(ConnorPersonalityMode)
+    local directAction, directReply = GetDirectConnorCommand(message)
+    if directAction then
+        ExecuteConnorAction(directAction)
+        AddConnorHistory("user", message)
+        AddConnorHistory("assistant", HttpService:JSONEncode({say=directReply, actions={directAction}}))
+        ConnorLogAdd("КОННОР", directReply)
+        SetConnorStatus(ConnorMode, DIODE_BLUE)
+        ConnorSpeak(directReply)
+        return
+    end
+    task.spawn(function()
+        local ok, raw = RequestConnor(message, context, token)
+        if token ~= ConnorRequestToken then return end
+        if not ok then
+            SetConnorDiode(DIODE_RED)
+            SetConnorStatus("ОШИБКА СВЯЗИ", DIODE_RED)
+            ConnorLogAdd("ОШИБКА", RussianOnly(tostring(raw)))
+            return
+        end
+        local say, actions, parsed = ParseConnorResponse(raw)
+        AddConnorHistory("user", message)
+        AddConnorHistory("assistant", raw)
+        -- Действия исполняются сразу, не ожидая генерации голоса.
+        for _, action in ipairs(actions) do
+            if token ~= ConnorRequestToken then return end
+            ExecuteConnorAction(action)
+        end
+        if not parsed then
+            ConnorLogAdd("ПАРСЕР", "Формат ответа был некорректен; команды не выполнялись.")
+        end
+        if say ~= "" then
+            ConnorLogAdd("КОННОР", say)
+            SetConnorStatus("ОТВЕЧАЕТ", DIODE_YELLOW)
+            ConnorSpeak(say)
+        else
+            SetConnorDiode(DIODE_BLUE)
+            SetConnorStatus(ConnorMode, DIODE_BLUE)
+        end
+    end)
+end
+
+ConnorSummonBtn.MouseButton1Click:Connect(SummonConnor)
+ConnorStopBtn.MouseButton1Click:Connect(function()
+    ConnorRequestToken = ConnorRequestToken + 1
+    CancelConnorMotion("остановлен")
+    StopConnorSpeech()
+    if ConnorBubble then ConnorBubble.Enabled = false end
+    if ConnorBubbleText then ConnorBubbleText.Text = "" end
+    SetConnorDiode(DIODE_BLUE)
+    SetConnorStatus("ОСТАНОВЛЕН", DIODE_BLUE)
+end)
+ConnorSendBtn.MouseButton1Click:Connect(SendConnorMessage)
+ConnorInput.FocusLost:Connect(function(enterPressed)
+    if enterPressed then SendConnorMessage() end
+end)
+
+ScreenGui.Destroying:Connect(function()
+    StopFish()
+    ConnorRequestToken = ConnorRequestToken + 1
+    CancelConnorMotion("закрыт")
+    StopConnorSpeech()
+    ClearConnorAnimations()
+    if ConnorModel then pcall(function() ConnorModel:Destroy() end) end
+end)
+SwitchTab("chat")
+RefreshArchive()
